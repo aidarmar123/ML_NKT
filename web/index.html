@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>КоррАналитика — мониторинг коррозии НКТ</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">КА</div>
+        <div class="brand-text">
+          <strong>КоррАналитика</strong>
+          <span>Мониторинг НКТ</span>
+        </div>
+      </div>
+
+      <nav class="nav" id="mainNav">
+        <button class="nav-btn active" data-view="overview">
+          <span class="nav-icon">◫</span>
+          <span>Обзор и реестр</span>
+        </button>
+        <button class="nav-btn" data-view="analytics">
+          <span class="nav-icon">◔</span>
+          <span>Аналитика</span>
+        </button>
+        <button class="nav-btn" data-view="integration">
+          <span class="nav-icon">⇄</span>
+          <span>Модель и API</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-status" id="modelStatusBox">
+        <div class="status-header">
+          <span class="dot dot-warn" id="modelStatusDot"></span>
+          <strong id="modelStatusTitle">Проверка сервера...</strong>
+        </div>
+        <p id="modelStatusDesc">Подключаемся к локальному API модели.</p>
+      </div>
+
+      <div class="sidebar-footer">
+        <span>Локальный контур</span>
+        <button class="theme-toggle" id="themeToggle" title="Переключить тему">☀ Светлая</button>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="pageTitle">Обзор и реестр скважин</h1>
+          <div class="file-meta" id="fileMeta">Файл данных не загружен</div>
+        </div>
+
+        <div class="topbar-actions">
+          <label class="btn btn-primary">
+            <input id="fileInput" type="file" accept=".csv,.xlsx,.xls" />
+            <span>＋ Загрузить файл</span>
+          </label>
+          <label class="btn btn-secondary" title="Если работаете без сервера — загрузите готовый CSV/JSON из predict.py">
+            <input id="predictionInput" type="file" accept=".csv,.json" />
+            <span>↥ Прогнозы CSV/JSON</span>
+          </label>
+          <button class="btn btn-ghost" id="exportBtn" disabled title="Экспортировать текущую таблицу в CSV">↓ Экспорт CSV</button>
+        </div>
+      </header>
+
+      <!-- VIEW 1: OVERVIEW & TABLE -->
+      <section class="view active" id="view-overview">
+        <div class="kpi-grid">
+          <article class="kpi-card">
+            <span class="kpi-label">Всего скважин</span>
+            <strong class="kpi-value mono" id="kpiTotal">—</strong>
+            <span class="kpi-sub" id="kpiSourceBadge">Ожидание файла</span>
+          </article>
+          <article class="kpi-card kpi-danger">
+            <span class="kpi-label" id="kpiHighLabel">Красная зона / Коррозия</span>
+            <strong class="kpi-value mono" id="kpiHigh">—</strong>
+            <span class="kpi-sub" id="kpiHighShare">Нет данных</span>
+          </article>
+          <article class="kpi-card kpi-warn">
+            <span class="kpi-label">Жёлтая зона (внимание)</span>
+            <strong class="kpi-value mono" id="kpiMedium">—</strong>
+            <span class="kpi-sub" id="kpiMediumSub">Доступно с моделью</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Скорость коррозии (факт)</span>
+            <strong class="kpi-value mono" id="kpiAvgRate">—</strong>
+            <span class="kpi-sub">ср., мм/год (справочно)</span>
+          </article>
+        </div>
+
+        <div class="charts-row">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Распределение по зонам</h2>
+                <span class="card-sub" id="donutSub">По фактическим данным файла</span>
+              </div>
+              <span class="badge" id="modeBadge">Факт / Демо</span>
+            </div>
+            <div class="donut-layout">
+              <div class="donut-chart" id="donutChart">
+                <div class="donut-hole">
+                  <strong class="mono" id="donutTotal">—</strong>
+                  <span>скважин</span>
+                </div>
+              </div>
+              <div class="donut-legend" id="donutLegend">
+                <div class="legend-item">
+                  <span class="dot dot-red"></span>
+                  <span class="legend-name" id="legRedName">Красная зона</span>
+                  <strong class="mono" id="legRedVal">—</strong>
+                </div>
+                <div class="legend-item">
+                  <span class="dot dot-warn"></span>
+                  <span class="legend-name" id="legYellowName">Жёлтая зона</span>
+                  <strong class="mono" id="legYellowVal">—</strong>
+                </div>
+                <div class="legend-item">
+                  <span class="dot dot-green"></span>
+                  <span class="legend-name" id="legGreenName">Зелёная зона</span>
+                  <strong class="mono" id="legGreenVal">—</strong>
+                </div>
+                <div class="legend-item">
+                  <span class="dot dot-muted"></span>
+                  <span class="legend-name">Нет данных</span>
+                  <strong class="mono" id="legUnknownVal">—</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Топ месторождений по риску</h2>
+                <span class="card-sub">Доля проблемных скважин</span>
+              </div>
+            </div>
+            <div class="bars-container" id="fieldMiniBars">
+              <div class="empty-mini">Загрузите CSV или XLSX для расчёта по месторождениям</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div class="table-toolbar">
+            <div class="toolbar-left">
+              <h2>Реестр скважин</h2>
+              <span class="row-counter mono" id="rowCount">0 записей</span>
+            </div>
+            <div class="toolbar-controls">
+              <input type="text" class="input" id="searchInput" placeholder="Поиск: скважина или месторождение..." />
+              <select class="select" id="zoneFilter">
+                <option value="all">Все статусы / зоны</option>
+                <option value="red">Красная зона / Коррозия</option>
+                <option value="yellow">Жёлтая зона (внимание)</option>
+                <option value="green">Зелёная / Не зафиксирована</option>
+                <option value="unknown">Нет данных</option>
+              </select>
+              <select class="select" id="fieldFilter">
+                <option value="all">Все месторождения</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th data-sort="rank" class="sortable">Приоритет <span class="sort-ind"></span></th>
+                  <th data-sort="well" class="sortable">Скважина <span class="sort-ind"></span></th>
+                  <th data-sort="risk" class="sortable">Риск, % <span class="sort-ind"></span></th>
+                  <th data-sort="zone" class="sortable">Зона / Статус <span class="sort-ind"></span></th>
+                  <th data-sort="rate" class="sortable">Скорость (факт) <span class="sort-ind"></span></th>
+                  <th data-sort="field" class="sortable">Месторождение <span class="sort-ind"></span></th>
+                  <th data-sort="depth" class="sortable">Глубина, м <span class="sort-ind"></span></th>
+                  <th>Ключевые факторы</th>
+                </tr>
+              </thead>
+              <tbody id="tableBody">
+                <tr>
+                  <td colspan="8" class="empty-cell">
+                    Загрузите сырой <b>Данные.xlsx</b> или <b>.csv</b> для анализа и расчёта рисков
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="table-footer">
+            <span id="tableNotice">При запущенном сервере файл автоматически отправляется в модель ML_NKT.</span>
+            <div class="pagination" id="pagination"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: ANALYTICS -->
+      <section class="view" id="view-analytics">
+        <div class="analytics-grid">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Топ-10 скважин с максимальным риском</h2>
+                <span class="card-sub">Приоритетный список на проверку НКТ</span>
+              </div>
+            </div>
+            <div class="bars-container" id="topWellsBars">
+              <div class="empty-mini">Нет загруженных данных</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Распределение по месторождениям</h2>
+                <span class="card-sub">Количество проблемных скважин к общему числу</span>
+              </div>
+            </div>
+            <div class="bars-container" id="allFieldsBars">
+              <div class="empty-mini">Нет загруженных данных</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: INTEGRATION & API -->
+      <section class="view" id="view-integration">
+        <div class="integration-grid">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Локальный сервер модели (FastAPI)</h2>
+                <span class="card-sub">Автоматический расчёт при загрузке .xlsx / .csv</span>
+              </div>
+            </div>
+            <div class="form-body">
+              <label class="field-label" for="apiUrlInput">Базовый URL сервера</label>
+              <div class="input-row">
+                <input type="url" class="input" id="apiUrlInput" placeholder="http://127.0.0.1:8000" />
+                <button class="btn btn-primary" id="saveApiBtn">Сохранить</button>
+                <button class="btn btn-ghost" id="checkApiBtn">Проверить</button>
+              </div>
+              <p class="help-text">
+                При загрузке файла сайт отправляет его на <code>POST /predict</code> (multipart/form-data).
+                Предобработка сырого Excel, расчёт дебита воды и инференс выполняются на стороне Python.
+              </p>
+              <div class="api-test-row">
+                <button class="btn btn-secondary" id="reloadModelBtn">↻ Перезагрузить model.joblib</button>
+                <span class="api-feedback" id="apiFeedback"></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Контракт ответа ML_NKT v2</h2>
+                <span class="card-sub">Соответствует server.py + src/predict.py</span>
+              </div>
+            </div>
+            <div class="form-body">
+              <pre class="code-block">{
+  "Cкважина": "C04_3126",
+  "prob_corrosion": 0.845,
+  "pred_label": 1,
+  "threshold": 0.35,
+  "red_threshold": 0.62,
+  "risk_rank": 1,
+  "risk_zone": "red",
+  "recommendation": "Срочный осмотр НКТ / усиленное ингибирование",
+  "top_factors": [
+    { "feature": "Cредняя обводненность, %", "shap_value": 0.42 }
+  ]
+}</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- LOADING SPINNER OVERLAY -->
+  <div class="loading-overlay" id="loadingOverlay">
+    <div class="loading-box">
+      <div class="spinner"></div>
+      <strong id="loadingTitle">Идёт расчёт моделью...</strong>
+      <span>Предобработка файла и вычисление факторов риска</span>
+    </div>
+  </div>
+
+  <!-- WELL DETAILS MODAL -->
+  <div class="modal" id="wellModal">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <div>
+          <span class="modal-kicker">Карточка скважины</span>
+          <h3 id="modalWellTitle">—</h3>
+        </div>
+        <button class="modal-close" id="modalClose">×</button>
+      </div>
+      <div class="modal-body" id="modalWellBody"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
