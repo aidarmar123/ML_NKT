@@ -14,11 +14,12 @@ PH = "рН воды, ед"
 FLOW = "Cредний дебит по жидкости, м3"
 WATER_CUT = "Cредняя обводненность, %"
 WATER_FLOW = "Расчётный дебит воды, м3/сут"
+CO2_MOL = "CO2, % мол,"
 CATEGORIES = ("Режим работы ЭЦН", "Диаметр НКТ")
 CONDITIONS = (
     PH, WATER_CUT, FLOW, WATER_FLOW, "Температура пластовая, оC",
     "Давление на устье, атм", "Давление пластовое, атм", "CО2, мг/л",
-    *CATEGORIES,
+    CO2_MOL, *CATEGORIES,
 )
 FEATURES = (*IONS, *CONDITIONS)
 
@@ -45,6 +46,7 @@ def prepare():
                         raise ValueError(f"{part}: неверный идентификатор или метка")
                     wells[part].add(row[WELL])
                     row[PH] = row[PH].strip().replace(",", ".")
+                    row[CO2_MOL] = row[CO2_MOL].strip().replace(",", ".")
                     row[WATER_FLOW] = ""
                     if row[FLOW] and row[WATER_CUT]:
                         row[WATER_FLOW] = float(row[FLOW]) * float(row[WATER_CUT]) / 100

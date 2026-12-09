@@ -51,8 +51,9 @@ def fitted_mvp_models(train_val_data):
         "logreg_f1": make_logreg(f1_features=F1_FEATURE_NAMES, C=1.0, random_seed=42),
         "ebm_f0": make_ebm(f1_features=None, outer_bags=4, max_bins=16, min_samples_leaf=15, learning_rate=0.04, use_interactions=True, random_seed=42),
         "ebm_f1": make_ebm(f1_features=F1_FEATURE_NAMES, outer_bags=4, max_bins=16, min_samples_leaf=15, learning_rate=0.04, random_seed=42),
-        "catboost_f0": make_catboost(f1_features=None, depth=3, iterations=120, learning_rate=0.05, l2_leaf_reg=5.0, use_monotone=False, random_seed=42),
-        "catboost_mono_f1": make_catboost(f1_features=F1_FEATURE_NAMES, depth=3, iterations=120, learning_rate=0.05, l2_leaf_reg=5.0, use_monotone=True, random_seed=42),
+        "catboost_f0": make_catboost(f1_features=None, depth=3, iterations=120, learning_rate=0.05, l2_leaf_reg=5.0, use_monotone=False, n_seeds=1, random_seed=42),
+        "catboost_bag5_f1": make_catboost(f1_features=F1_FEATURE_NAMES, depth=3, iterations=80, learning_rate=0.05, l2_leaf_reg=5.0, use_monotone=False, n_seeds=5, random_seed=42),
+        "catboost_mono_f1": make_catboost(f1_features=F1_FEATURE_NAMES, depth=3, iterations=120, learning_rate=0.05, l2_leaf_reg=5.0, use_monotone=True, n_seeds=1, random_seed=42),
     }
     for est in models.values():
         est.fit(X_tr, y_tr)
@@ -71,7 +72,7 @@ def test_data_contract():
 
         assert len(X) == expected_rows[part]
         assert list(X.columns) == list(FEATURES)
-        assert len(X.columns) == 17
+        assert len(X.columns) == 18
         assert set(y.unique()).issubset({0, 1})
         assert len(meta) == len(X)
 
@@ -178,7 +179,8 @@ def test_determinism(train_val_data):
     builders = {
         "logreg": lambda: make_logreg(f1_features=F1_FEATURE_NAMES, C=0.3, use_wc_spline=True, random_seed=42),
         "ebm": lambda: make_ebm(f1_features=None, outer_bags=4, max_bins=16, min_samples_leaf=15, learning_rate=0.04, random_seed=42),
-        "catboost": lambda: make_catboost(f1_features=None, depth=3, iterations=100, learning_rate=0.05, l2_leaf_reg=5.0, random_seed=42),
+        "catboost": lambda: make_catboost(f1_features=None, depth=3, iterations=100, learning_rate=0.05, l2_leaf_reg=5.0, n_seeds=1, random_seed=42),
+        "catboost_bag5": lambda: make_catboost(f1_features=("pco2_wh", "pco2_res"), depth=3, iterations=60, learning_rate=0.05, l2_leaf_reg=5.0, n_seeds=5, random_seed=42),
     }
     for name, build in builders.items():
         m1 = build().fit(X_tr, y_tr)
@@ -218,7 +220,10 @@ def test_predict_cli_contract(train_val_data, fitted_mvp_models, tmp_path: Path)
     model_path = tmp_path / "model.joblib"
     input_df.to_csv(in_csv, index=False, encoding="utf-8-sig")
 
-    joblib.dump({"estimator": fitted_mvp_models["catboost_f0"], "threshold": 0.35}, model_path)
+    joblib.dump(
+        {"estimator": fitted_mvp_models["catboost_bag5_f1"], "threshold": 0.18, "red_threshold": 0.40},
+        model_path,
+    )
     out = predict_csv(model_path, in_csv, out_csv)
 
     expected_cols = [
@@ -228,9 +233,24 @@ def test_predict_cli_contract(train_val_data, fitted_mvp_models, tmp_path: Path)
         "pred_label",
         "threshold",
         "risk_rank",
+        "risk_zone",
         "top_features_explanation",
     ]
     assert list(out.columns) == expected_cols
     assert len(out) == 10
     assert set(out["risk_rank"]) == set(range(1, 11))
+    assert set(out["risk_zone"]).issubset({"red", "yellow", "green"})
     assert out_csv.exists()
+
+
+def test_pco2_boundary_conditions(train_val_data):
+    """Verify pCO2_wh is NaN on wellhead stub <=0.1 and pCO2_res is NaN when P_RES is NaN."""
+    X_tr, y_tr, _, X_va, _, _ = train_val_data
+    fb = FeatureBuilder(f1_features=("pco2_wh", "pco2_res")).fit(X_tr, y_tr)
+    X_edge = X_va.iloc[:2].copy().reset_index(drop=True)
+    X_edge.loc[0, P_WH] = 0.05
+    X_edge.loc[0, P_RES] = np.nan
+    out = fb.transform(X_edge)
+    assert np.isnan(out.loc[0, "pco2_wh"])
+    assert np.isnan(out.loc[0, "pco2_res"])
+    assert np.isfinite(out.loc[1, "pco2_wh"]) and out.loc[1, "pco2_wh"] > 0.0

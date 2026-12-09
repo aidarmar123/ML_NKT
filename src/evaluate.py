@@ -72,6 +72,9 @@ def compute_threshold_metrics(
     p = np.asarray(probs, dtype=float)
     y_pred = (p >= threshold).astype(int)
     tn, fp, fn, tp = confusion_matrix(y, y_pred, labels=[0, 1]).ravel()
+    prec = float(precision_score(y, y_pred, zero_division=0))
+    rec = float(recall_score(y, y_pred, zero_division=0))
+    f2 = float((5.0 * prec * rec) / (4.0 * prec + rec)) if (prec + rec) > 0 else 0.0
     return {
         "threshold": float(threshold),
         "tp": int(tp),
@@ -80,9 +83,10 @@ def compute_threshold_metrics(
         "tn": int(tn),
         "predicted_pos": int(tp + fp),
         "predicted_rate": float((tp + fp) / len(y)) if len(y) else 0.0,
-        "precision": float(precision_score(y, y_pred, zero_division=0)),
-        "recall": float(recall_score(y, y_pred, zero_division=0)),
+        "precision": prec,
+        "recall": rec,
         "f1": float(f1_score(y, y_pred, zero_division=0)),
+        "f2": f2,
     }
 
 
@@ -121,9 +125,9 @@ def select_operating_points(
     y_true: np.ndarray | pd.Series,
     probs: np.ndarray,
     budget_fractions: tuple[float, ...] = (0.15, 0.25, 0.35),
-    recall_targets: tuple[float, ...] = (0.75, 0.85),
+    recall_targets: tuple[float, ...] = (0.75, 0.85, 0.90, 0.95),
 ) -> dict[str, dict[str, Any]]:
-    """Select all operating thresholds strictly on validation (TZ 6 Level 2.4)."""
+    """Select all operating thresholds strictly on validation (TZ 6 Level 2.4 + F2/cost modes)."""
     y = np.asarray(y_true, dtype=int)
     p = np.asarray(probs, dtype=float)
     candidates = np.unique(np.concatenate([p, np.array([0.0])]))
@@ -152,14 +156,58 @@ def select_operating_points(
                 best_metrics = m
         points[key] = best_metrics if best_metrics is not None else compute_threshold_metrics(y, p, 0.0)
 
-    # Reference F1-maximizing threshold.
-    best_f1: dict[str, Any] | None = None
-    for t in candidates:
-        m = compute_threshold_metrics(y, p, float(t))
-        if best_f1 is None or m["f1"] > best_f1["f1"] + 1e-12:
-            best_f1 = m
-    points["best_f1"] = best_f1 if best_f1 is not None else compute_threshold_metrics(y, p, 0.5)
+    # Asymmetric-cost F2-maximizing and 5x FN cost-minimizing thresholds.
+    all_m = [compute_threshold_metrics(y, p, float(t)) for t in candidates]
+    points["best_f2"] = max(all_m, key=lambda m: (round(m["f2"], 12), round(m["recall"], 12), -m["threshold"]))
+    points["min_cost_5x"] = min(all_m, key=lambda m: (5 * m["fn"] + m["fp"], -m["recall"], m["threshold"]))
+    points["best_f1"] = max(all_m, key=lambda m: (round(m["f1"], 12), -m["threshold"]))
     return points
+
+
+def assign_risk_zone(
+    probs: np.ndarray,
+    yellow_threshold: float,
+    red_threshold: float,
+) -> np.ndarray:
+    """Assign 3-zone traffic-light risk label ('red', 'yellow', 'green')."""
+    p = np.asarray(probs, dtype=float)
+    hi = max(float(yellow_threshold), float(red_threshold))
+    lo = min(float(yellow_threshold), float(red_threshold))
+    return np.where(p >= hi, "red", np.where(p >= lo, "yellow", "green"))
+
+
+def compute_risk_zone_summary(
+    y_true: np.ndarray | pd.Series,
+    probs: np.ndarray,
+    yellow_threshold: float,
+    red_threshold: float,
+) -> list[dict[str, Any]]:
+    """Summarize observed corrosion rates inside red/yellow/green risk zones."""
+    y = np.asarray(y_true, dtype=int)
+    zones = assign_risk_zone(probs, yellow_threshold, red_threshold)
+    n_total = len(y)
+    total_pos = int(y.sum())
+    rows = []
+    for zone, desc in (
+        ("red", f"Красная (p ≥ {red_threshold:.4f}) — срочный осмотр / ингибирование"),
+        ("yellow", f"Жёлтая ({yellow_threshold:.4f} ≤ p < {red_threshold:.4f}) — доп. обследование"),
+        ("green", f"Зелёная (p < {yellow_threshold:.4f}) — штатный режим"),
+    ):
+        mask = zones == zone
+        n = int(mask.sum())
+        pos = int(y[mask].sum())
+        rows.append(
+            {
+                "zone": zone,
+                "description": desc,
+                "n_rows": n,
+                "share_of_fund": float(n / n_total) if n_total else 0.0,
+                "n_pos": pos,
+                "corrosion_rate": float(pos / n) if n else None,
+                "share_of_all_corrosion": float(pos / total_pos) if total_pos else 0.0,
+            }
+        )
+    return rows
 
 
 def cluster_bootstrap_ci(

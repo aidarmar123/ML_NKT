@@ -41,6 +41,7 @@ from src.data import (
 from src.evaluate import (
     cluster_bootstrap_ci,
     compute_prob_metrics,
+    compute_risk_zone_summary,
     compute_segment_report,
     compute_threshold_metrics,
     compute_topk_metrics,
@@ -54,6 +55,7 @@ from src.evaluate import (
 from src.features import F1_FEATURE_NAMES
 from src.models import (
     PlattCalibratedModel,
+    SeedBaggedCatBoost,
     build_model_from_spec,
     explain_rows,
     unwrap_pipeline,
@@ -224,14 +226,43 @@ def _run_level1_selection(
     variant_comparisons: dict[str, dict[str, Any]] = {}
 
     for family, grid in family_grids.items():
-        print(f"[Level 1] Running F0 5x5 CV grid for {family} ({len(grid)} configs)...", flush=True)
-        results = Parallel(n_jobs=n_jobs)(
-            delayed(_evaluate_candidate)(
-                family, "F0", None, p, X_train, y_train, groups_train, meta_train,
-                cv_seeds, n_splits, seed, False,
+        flag_key = {"logreg": "use_wc_spline", "ebm": "use_interactions", "catboost": "use_monotone"}[family]
+        top_k_key = {"ebm": "ebm_interaction_top_k", "catboost": "catboost_monotone_top_k"}.get(family)
+        top_k_cap = int(config[top_k_key]) if (top_k_key and config.get(top_k_key)) else None
+
+        if top_k_cap is not None:
+            base_grid = [p for p in grid if not p.get(flag_key)]
+            print(
+                f"[Level 1] Running F0 5x5 CV grid for {family} "
+                f"({len(base_grid)} base + top-{top_k_cap} {flag_key}=True)...",
+                flush=True,
             )
-            for p in grid
-        )
+            base_results = Parallel(n_jobs=n_jobs)(
+                delayed(_evaluate_candidate)(
+                    family, "F0", None, p, X_train, y_train, groups_train, meta_train,
+                    cv_seeds, n_splits, seed, False,
+                )
+                for p in base_grid
+            )
+            base_results.sort(key=lambda r: (-r["cv_ap_mean"], r["cv_brier_mean"]))
+            ext_grid = [{**r["params"], flag_key: True} for r in base_results[:top_k_cap]]
+            ext_results = Parallel(n_jobs=n_jobs)(
+                delayed(_evaluate_candidate)(
+                    family, "F0", None, p, X_train, y_train, groups_train, meta_train,
+                    cv_seeds, n_splits, seed, False,
+                )
+                for p in ext_grid
+            )
+            results = base_results + ext_results
+        else:
+            print(f"[Level 1] Running F0 5x5 CV grid for {family} ({len(grid)} configs)...", flush=True)
+            results = Parallel(n_jobs=n_jobs)(
+                delayed(_evaluate_candidate)(
+                    family, "F0", None, p, X_train, y_train, groups_train, meta_train,
+                    cv_seeds, n_splits, seed, False,
+                )
+                for p in grid
+            )
         results.sort(key=lambda r: (-r["cv_ap_mean"], r["cv_brier_mean"]))
 
         # Record top candidate + mandatory structural ablations with LOGO
@@ -245,7 +276,6 @@ def _run_level1_selection(
             cv_rows.append(_cv_row_summary(rec, "f0_best" if idx == 0 else "f0_grid"))
 
         # Track mandatory TZ 5.1 structural comparisons (spline, interactions, monotone)
-        flag_key = {"logreg": "use_wc_spline", "ebm": "use_interactions", "catboost": "use_monotone"}[family]
         best_false = next((r for r in results if not r["params"].get(flag_key)), None)
         best_true = next((r for r in results if r["params"].get(flag_key)), None)
         for label, rec in (("off", best_false), ("on", best_true)):
@@ -350,6 +380,29 @@ def _run_level1_selection(
 
         candidates.sort(key=lambda r: (-r["cv_ap_mean"], r["cv_brier_mean"]))
         finalists_level1[family] = candidates[0]
+
+    # 4. Optional multi-seed bagging check for CatBoost finalist (reduces variance on N=741)
+    bag_seeds = int(config.get("catboost_bag_seeds", 1))
+    if bag_seeds > 1:
+        cb_fin = finalists_level1["catboost"]
+        f1_cb = tuple(cb_fin["f1_features"]) or None
+        bag_params = {**cb_fin["params"], "n_seeds": bag_seeds}
+        print(f"[Level 1] Evaluating {bag_seeds}-seed CatBoost bagging on {cb_fin['feature_set']}...", flush=True)
+        bag_rec = _evaluate_candidate(
+            "catboost", cb_fin["feature_set"], f1_cb, bag_params,
+            X_train, y_train, groups_train, meta_train,
+            cv_seeds, n_splits, seed, compute_logo=True,
+        )
+        cv_rows.append(_cv_row_summary(bag_rec, f"catboost_bag_{bag_seeds}"))
+        variant_comparisons["catboost_seed_bagging"] = {
+            "1_seed": _cv_row_summary(cb_fin, "ablation"),
+            f"{bag_seeds}_seeds": _cv_row_summary(bag_rec, "ablation"),
+        }
+        if (
+            bag_rec["cv_ap_mean"] >= cb_fin["cv_ap_mean"] - 1e-4
+            and bag_rec["cv_brier_mean"] <= cb_fin["cv_brier_mean"] + 1e-4
+        ):
+            finalists_level1["catboost"] = bag_rec
 
     return {
         "dummy": dummy_rec,
@@ -469,8 +522,11 @@ def _plot_catboost_shap(
     pipe = unwrap_pipeline(cb_estimator)
     X_feat = pipe.named_steps["features"].transform(X_eval)
     model = pipe.named_steps["model"]
-    pool = Pool(X_feat, cat_features=list(CATEGORIES))
-    shap_vals = np.asarray(model.get_feature_importance(pool, type="ShapValues"), dtype=float)[:, :-1]
+    if isinstance(model, SeedBaggedCatBoost):
+        shap_vals = model.get_shap_values(X_feat)[:, :-1]
+    else:
+        pool = Pool(X_feat, cat_features=list(CATEGORIES))
+        shap_vals = np.asarray(model.get_feature_importance(pool, type="ShapValues"), dtype=float)[:, :-1]
     feat_names = list(X_feat.columns)
 
     # 1. Summary plot: mean |SHAP| + signed dispersion colored by percentile rank
@@ -524,6 +580,7 @@ def _plot_catboost_shap(
         ax.set_title(f"SHAP dependence: {col}", fontsize=10)
         if col in (WATER_FLOW, CL):
             ax.set_xscale("symlog", linthresh=10.0)
+            ax.set_xlim(left=0)
         ax.grid(alpha=0.3)
         cbar_d = fig.colorbar(sc_d, ax=ax, pad=0.02)
         cbar_d.set_label("WC, %", fontsize=8)
@@ -537,10 +594,14 @@ def _render_report(metrics: dict[str, Any], out_path: Path) -> None:
     lines: list[str] = []
     w = lines.append
 
-    w("# Отчёт по ML-модели классификации выявления коррозии НКТ\n")
+    ver = metrics["config"].get("version", "v1")
+    w(f"# Отчёт по ML-модели классификации выявления коррозии НКТ ({ver})\n")
     w(f"- **Seed:** `{metrics['config']['random_seed']}` | **Python:** `{metrics['environment']['python_version']}`")
     w(f"- **Выбранная финальная модель:** `{metrics['winner']['label']}` (`feature_set={metrics['winner']['feature_set']}`, калибровка Platt: `{'да' if metrics['winner']['calibrated'] else 'нет'}`)")
-    w(f"- **Рабочий порог по умолчанию ({metrics['winner']['primary_threshold_mode']}):** `t = {metrics['winner']['threshold']:.4f}`\n")
+    w(
+        f"- **Рабочий порог доп. обследования ({metrics['winner']['primary_threshold_mode']}):** `t = {metrics['winner']['threshold']:.4f}` | "
+        f"**Порог красной зоны ({metrics['winner'].get('red_threshold_mode', 'top_25')}):** `t_red = {metrics['winner'].get('red_threshold', metrics['winner']['threshold']):.4f}`\n"
+    )
 
     # 1. Level 1 + Level 2 comparison table (F0 & F1 across all 4 families)
     w("## 1. Сравнительная таблица 4 семейств моделей (F0 и F1): внутренняя CV 5×5, LOGO и Validation\n")
@@ -619,9 +680,20 @@ def _render_report(metrics: dict[str, Any], out_path: Path) -> None:
         else:
             w(
                 f"| `{mode}` | {_fmt(pt['threshold'], 4)} | {pt['predicted_pos']} ({pt['predicted_rate']*100:.1f}%) | "
-                f"{pt['tp']} | {pt['fp']} | {_fmt(pt['precision'])} | {_fmt(pt['recall'])} | F1={_fmt(pt['f1'])} |"
+                f"{pt['tp']} | {pt['fp']} | {_fmt(pt['precision'])} | {_fmt(pt['recall'])} | F1={_fmt(pt['f1'])} / F2={_fmt(pt.get('f2'))} |"
             )
     w("")
+
+    if metrics["level2"].get("winner_risk_zones"):
+        w("### 2.2. Светофор зон риска на `validation.csv`\n")
+        w("| Зона риска | Скважин (% фонда) | Факт. коррозия | Доля коррозии в зоне | Доля от всех аварий |")
+        w("|---|---:|---:|---:|---:|")
+        for z in metrics["level2"]["winner_risk_zones"]:
+            w(
+                f"| {z['description']} | {z['n_rows']} ({z['share_of_fund']*100:.1f}%) | "
+                f"{z['n_pos']} | {_fmt(z['corrosion_rate'])} | {z['share_of_all_corrosion']*100:.1f}% |"
+            )
+        w("")
 
     # 3. Validation segment report & Rounding audit
     w("## 3. Сегментный разрез и аудит округления на `validation.csv`\n")
@@ -695,9 +767,20 @@ def _render_report(metrics: dict[str, Any], out_path: Path) -> None:
         for mode, m_op in p_main["operating_points_test"].items():
             w(
                 f"| `{mode}` | t={m_op['threshold']:.4f} | {m_op['tp']} | {m_op['fp']} | {m_op['fn']} | "
-                f"{_fmt(m_op['precision'])} | {_fmt(m_op['recall'])} | F1={_fmt(m_op['f1'])} |"
+                f"{_fmt(m_op['precision'])} | {_fmt(m_op['recall'])} | F1={_fmt(m_op['f1'])} / F2={_fmt(m_op.get('f2'))} |"
             )
         w("")
+
+        if p_main.get("risk_zones"):
+            w("### 5.1b. Светофор зон риска на `test.csv`\n")
+            w("| Зона риска | Скважин (% фонда) | Факт. коррозия | Доля коррозии в зоне | Доля от всех аварий |")
+            w("|---|---:|---:|---:|---:|")
+            for z in p_main["risk_zones"]:
+                w(
+                    f"| {z['description']} | {z['n_rows']} ({z['share_of_fund']*100:.1f}%) | "
+                    f"{z['n_pos']} | {_fmt(z['corrosion_rate'])} | {z['share_of_all_corrosion']*100:.1f}% |"
+                )
+            w("")
 
         w("### 5.2. Сегментный разрез на `test.csv`\n")
         w("| Сегмент | Строк | Положит. | Доля `y=1` | Средн. `p` | AP | ROC-AUC | Brier | Доля ≥ `t` | FP | FN |")
@@ -802,12 +885,16 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             recall_targets=tuple(config["recall_targets"]),
         )
         t_primary = ops[config["primary_threshold_mode"]]["threshold"]
+        red_mode = config.get("red_threshold_mode", "top_25")
+        t_red = ops[red_mode]["threshold"]
         ra = run_rounding_audit(
             chosen_est, X_val, y_val, t_primary, max_drop=float(config.get("rounding_audit_max_drop", 0.05))
         )
         segs = compute_segment_report(y_val, chosen_p, meta_val, t_primary)
+        zones = compute_risk_zone_summary(y_val, chosen_p, t_primary, t_red)
 
-        label = f"{family} ({rec['feature_set']})"
+        bag_suffix = f", {rec['params']['n_seeds']}x bag" if rec["params"].get("n_seeds", 1) > 1 else ""
+        label = f"{family} ({rec['feature_set']}{bag_suffix})"
         fitted_finalists[family] = chosen_est
         val_probs_finalists[label] = chosen_p
         level2_finalists[family] = {
@@ -828,8 +915,10 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             "ci95": ci,
             "operating_points": ops,
             "primary_threshold": t_primary,
+            "red_threshold": t_red,
             "rounding_audit": ra,
             "segments": segs,
+            "risk_zones": zones,
             "selection_score": float(0.5 * rec["cv_ap_mean"] + 0.5 * chosen_m["ap"]),
         }
 
@@ -841,15 +930,17 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
     winner_family = winner_info["family"]
     winner_est = fitted_finalists[winner_family]
     winner_threshold = float(winner_info["primary_threshold"])
+    winner_red_threshold = float(winner_info["red_threshold"])
     winner_val_probs = positive_proba(winner_est, X_val)
 
     print(
         f"[Level 2] Selected winner: {winner_info['label']} "
         f"(CV AP={winner_info['cv_ap_mean']:.4f}, Val AP={winner_info['chosen_val']['ap']:.4f}, "
-        f"Val Brier={winner_info['chosen_val']['brier']:.4f}, t={winner_threshold:.4f})"
+        f"Val Brier={winner_info['chosen_val']['brier']:.4f}, t={winner_threshold:.4f}, t_red={winner_red_threshold:.4f})",
+        flush=True,
     )
 
-    # Generate validation predictions CSV (TZ 8.3)
+    # Generate validation predictions CSV (TZ 8.3 + risk_zone)
     output_dir.mkdir(parents=True, exist_ok=True)
     plots_dir = output_dir / "plots"
     plots_dir.mkdir(parents=True, exist_ok=True)
@@ -859,6 +950,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         wells=groups_val,
         estimator=winner_est,
         threshold=winner_threshold,
+        red_threshold=winner_red_threshold,
         y_true=y_val,
         meta_df=meta_val,
     )
@@ -933,7 +1025,9 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         "estimator": winner_est,
         "dummy_estimator": dummy_est,
         "threshold": winner_threshold,
+        "red_threshold": winner_red_threshold,
         "primary_threshold_mode": config["primary_threshold_mode"],
+        "red_threshold_mode": config.get("red_threshold_mode", "top_25"),
         "operating_points": winner_info["operating_points"],
         "winner_spec": {
             "family": winner_family,
@@ -967,7 +1061,9 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
                 "params": winner_info["params"],
                 "calibrated": winner_info["calibrated"],
                 "primary_threshold_mode": config["primary_threshold_mode"],
+                "red_threshold_mode": config.get("red_threshold_mode", "top_25"),
                 "threshold": winner_threshold,
+                "red_threshold": winner_red_threshold,
                 "operating_points": winner_info["operating_points"],
             },
             "comparison_summary": comparison_summary,
@@ -979,6 +1075,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
                 "dummy": {"val": dummy_val_metrics, "ci95": dummy_val_ci},
                 "finalists": level2_finalists,
                 "winner_segments": winner_info["segments"],
+                "winner_risk_zones": winner_info["risk_zones"],
                 "winner_rounding_audit": winner_info["rounding_audit"],
                 "error_analysis": error_analysis,
             },
@@ -1009,6 +1106,7 @@ def run_evaluate_test(artifact_path: Path, output_dir: Path) -> dict[str, Any]:
     winner_est = artifact["estimator"]
     dummy_est = artifact["dummy_estimator"]
     threshold = float(artifact["threshold"])
+    red_threshold = float(artifact.get("red_threshold", threshold))
     ops_val = artifact["operating_points"]
 
     p_test = positive_proba(winner_est, X_test)
@@ -1030,6 +1128,7 @@ def run_evaluate_test(artifact_path: Path, output_dir: Path) -> dict[str, Any]:
         if not mode.startswith("top_")
     }
     segments = compute_segment_report(y_test, p_test, meta_test, threshold)
+    risk_zones = compute_risk_zone_summary(y_test, p_test, threshold, red_threshold)
     rounding = run_rounding_audit(
         winner_est, X_test, y_test, threshold, max_drop=float(config.get("rounding_audit_max_drop", 0.05))
     )
@@ -1082,6 +1181,7 @@ def run_evaluate_test(artifact_path: Path, output_dir: Path) -> dict[str, Any]:
         wells=groups_test,
         estimator=winner_est,
         threshold=threshold,
+        red_threshold=red_threshold,
         y_true=y_test,
         meta_df=meta_test,
     )
@@ -1102,12 +1202,14 @@ def run_evaluate_test(artifact_path: Path, output_dir: Path) -> dict[str, Any]:
             "dummy_test": dummy_m,
             "primary_train_only": {
                 "threshold": threshold,
+                "red_threshold": red_threshold,
                 "prob_metrics": prob_m,
                 "ci95": ci95,
                 "threshold_metrics": thr_m,
                 "topk": topk,
                 "operating_points_test": op_test,
                 "segments": segments,
+                "risk_zones": risk_zones,
                 "rounding_audit": rounding,
             },
             "reference_train_plus_val": ref_result,

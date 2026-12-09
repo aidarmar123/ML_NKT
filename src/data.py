@@ -9,6 +9,7 @@ import pandas as pd
 
 from scripts.prepare_classification import (
     CATEGORIES,
+    CO2_MOL,
     CONDITIONS,
     FEATURES,
     FLOW,

@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from src.data import WELL, load_inference_csv
-from src.evaluate import positive_proba
+from src.evaluate import assign_risk_zone, positive_proba
 from src.models import explain_rows
 
 
@@ -20,16 +20,19 @@ def build_prediction_frame(
     wells: pd.Series,
     estimator: Any,
     threshold: float,
+    red_threshold: float | None = None,
     y_true: pd.Series | None = None,
     meta_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Build prediction DataFrame conforming to TZ 8.3 output contract."""
+    """Build prediction DataFrame conforming to TZ 8.3 output contract + risk_zone."""
     probs = positive_proba(estimator, X)
     pred_label = (probs >= threshold).astype(int)
     # Deterministic 1-based descending risk rank (1 = highest predicted risk).
     order = np.argsort(-probs, kind="mergesort")
     ranks = np.empty(len(probs), dtype=int)
     ranks[order] = np.arange(1, len(probs) + 1)
+    hi_thr = float(red_threshold) if red_threshold is not None else float(threshold)
+    zones = assign_risk_zone(probs, yellow_threshold=float(threshold), red_threshold=hi_thr)
     explanations = explain_rows(estimator, X, top_k=3)
 
     out = pd.DataFrame(
@@ -40,6 +43,7 @@ def build_prediction_frame(
             "pred_label": pred_label,
             "threshold": float(threshold),
             "risk_rank": ranks,
+            "risk_zone": zones,
             "top_features_explanation": explanations,
         }
     )
@@ -60,6 +64,7 @@ def predict_csv(model_path: Path | str, input_path: Path | str, output_path: Pat
         wells=wells,
         estimator=artifact["estimator"],
         threshold=float(artifact["threshold"]),
+        red_threshold=artifact.get("red_threshold"),
     )
     out_file = Path(output_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)

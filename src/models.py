@@ -119,6 +119,68 @@ def make_ebm(
     return Pipeline([("features", FeatureBuilder(f1_features=f1 or None)), ("model", clf)])
 
 
+class SeedBaggedCatBoost(BaseEstimator, ClassifierMixin):
+    """Deterministic multi-seed ensemble of CatBoostClassifier with averaged TreeSHAP."""
+
+    def __init__(
+        self,
+        cat_features: list[str],
+        depth: int = 4,
+        iterations: int = 200,
+        learning_rate: float = 0.03,
+        l2_leaf_reg: float = 10.0,
+        monotone_constraints: list[int] | None = None,
+        n_seeds: int = 1,
+        random_seed: int = 42,
+    ):
+        self.cat_features = cat_features
+        self.depth = depth
+        self.iterations = iterations
+        self.learning_rate = learning_rate
+        self.l2_leaf_reg = l2_leaf_reg
+        self.monotone_constraints = monotone_constraints
+        self.n_seeds = n_seeds
+        self.random_seed = random_seed
+
+    def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray):
+        self.estimators_: list[CatBoostClassifier] = []
+        self.classes_ = np.array([0, 1])
+        for i in range(int(self.n_seeds)):
+            params: dict[str, Any] = dict(
+                loss_function="Logloss",
+                cat_features=list(self.cat_features),
+                depth=self.depth,
+                iterations=self.iterations,
+                learning_rate=self.learning_rate,
+                l2_leaf_reg=self.l2_leaf_reg,
+                random_seed=int(self.random_seed) + i,
+                thread_count=1,
+                verbose=False,
+                allow_writing_files=False,
+            )
+            if self.monotone_constraints is not None:
+                params["monotone_constraints"] = list(self.monotone_constraints)
+            cb = CatBoostClassifier(**params)
+            cb.fit(X, y)
+            self.estimators_.append(cb)
+        return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        probs = np.mean([est.predict_proba(X) for est in self.estimators_], axis=0)
+        return np.clip(probs, 0.0, 1.0)
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        return (self.predict_proba(X)[:, 1] >= 0.5).astype(int)
+
+    def get_shap_values(self, X: pd.DataFrame) -> np.ndarray:
+        pool = Pool(X, cat_features=list(self.cat_features))
+        shaps = [
+            np.asarray(est.get_feature_importance(pool, type="ShapValues"), dtype=float)
+            for est in self.estimators_
+        ]
+        return np.mean(shaps, axis=0)
+
+
 def make_catboost(
     f1_features: tuple[str, ...] | None = None,
     depth: int = 4,
@@ -126,30 +188,26 @@ def make_catboost(
     learning_rate: float = 0.03,
     l2_leaf_reg: float = 5.0,
     use_monotone: bool = False,
+    n_seeds: int = 1,
     random_seed: int = 42,
 ) -> Pipeline:
     f1 = tuple(f1_features or ())
     cols = list(FEATURES) + list(f1)
-    params: dict[str, Any] = dict(
-        loss_function="Logloss",
+    mono = [1 if c in (WATER_CUT, WATER_FLOW) else 0 for c in cols] if use_monotone else None
+    clf = SeedBaggedCatBoost(
         cat_features=list(CATEGORIES),
         depth=depth,
         iterations=iterations,
         learning_rate=learning_rate,
         l2_leaf_reg=l2_leaf_reg,
+        monotone_constraints=mono,
+        n_seeds=n_seeds,
         random_seed=random_seed,
-        thread_count=1,
-        verbose=False,
-        allow_writing_files=False,
     )
-    if use_monotone:
-        params["monotone_constraints"] = [
-            1 if c in (WATER_CUT, WATER_FLOW) else 0 for c in cols
-        ]
     return Pipeline(
         [
             ("features", FeatureBuilder(f1_features=f1 or None)),
-            ("model", CatBoostClassifier(**params)),
+            ("model", clf),
         ]
     )
 
@@ -231,6 +289,12 @@ def explain_rows(estimator: Any, X: pd.DataFrame, top_k: int = 3) -> list[str]:
             scores = np.asarray(data["scores"], dtype=float)
             explanations.append(_format_top_k(names, scores, top_k=top_k))
         return explanations
+
+    if isinstance(model, SeedBaggedCatBoost):
+        X_feat = pipe.named_steps["features"].transform(X)
+        shap_vals = model.get_shap_values(X_feat)
+        feat_names = list(X_feat.columns)
+        return [_format_top_k(feat_names, shap_vals[i, :-1], top_k=top_k) for i in range(len(X_feat))]
 
     if isinstance(model, CatBoostClassifier):
         X_feat = pipe.named_steps["features"].transform(X)

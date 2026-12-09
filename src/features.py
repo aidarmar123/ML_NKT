@@ -15,6 +15,7 @@ from src.data import (
     CATEGORIES,
     CL,
     CO2,
+    CO2_MOL,
     CO3,
     FEATURES,
     FLOW,
@@ -52,14 +53,16 @@ F1_FEATURE_NAMES: tuple[str, ...] = (
     "v_sl_proxy",
     "v_sw_proxy",
     "p_wh_low_flag",
+    "pco2_wh",
+    "pco2_res",
 )
 
 # Skewed non-negative features eligible for log1p in linear models (TZ 4.1).
 LOG1P_BASE_FEATURES: frozenset[str] = frozenset(
-    (*IONS, FLOW, WATER_FLOW, P_WH, P_RES, CO2)
+    (*IONS, FLOW, WATER_FLOW, P_WH, P_RES, CO2, CO2_MOL)
 )
 LOG1P_F1_FEATURES: frozenset[str] = frozenset(
-    ("cl_hco3_molar", "larson_skold_idx", "ion_sum_7", "v_sl_proxy", "v_sw_proxy")
+    ("cl_hco3_molar", "larson_skold_idx", "ion_sum_7", "v_sl_proxy", "v_sw_proxy", "pco2_wh", "pco2_res")
 )
 
 
@@ -95,6 +98,10 @@ def _compute_f1_columns(df: pd.DataFrame) -> dict[str, pd.Series]:
 
     p_wh_low_flag = p_wh.le(0.1).astype(float).where(p_wh.notna())
 
+    co2_mol = df[CO2_MOL].where(df[CO2_MOL].ge(0))
+    pco2_wh = p_wh.where(p_wh.gt(0.1)) * co2_mol / 100.0
+    pco2_res = df[P_RES].where(df[P_RES].gt(0)) * co2_mol / 100.0
+
     cols = {
         "cl_hco3_molar": cl_hco3_molar,
         "larson_skold_idx": larson_skold_idx,
@@ -104,6 +111,8 @@ def _compute_f1_columns(df: pd.DataFrame) -> dict[str, pd.Series]:
         "v_sl_proxy": v_sl_proxy,
         "v_sw_proxy": v_sw_proxy,
         "p_wh_low_flag": p_wh_low_flag,
+        "pco2_wh": pco2_wh,
+        "pco2_res": pco2_res,
     }
     return {k: s.replace([np.inf, -np.inf], np.nan).astype(float) for k, s in cols.items()}
 
