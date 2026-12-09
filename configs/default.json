@@ -1,0 +1,33 @@
+{
+  "random_seed": 42,
+  "cv_seeds": [42, 43, 44, 45, 46],
+  "cv_splits": 5,
+  "bootstrap_iters": 4000,
+  "bootstrap_seed": 42,
+  "data_dir": "data",
+  "feature_sets": ["F0", "F1"],
+  "primary_threshold_mode": "recall_75",
+  "budget_fractions": [0.15, 0.25, 0.35],
+  "recall_targets": [0.75, 0.85],
+  "rounding_audit_max_drop": 0.05,
+  "logreg_grid": {
+    "C": [0.03, 0.1, 0.3, 1.0, 3.0, 10.0],
+    "use_wc_spline": [false, true],
+    "add_p_res_missing_flag": [false, true],
+    "class_weight": [null]
+  },
+  "ebm_grid": {
+    "outer_bags": [16],
+    "max_bins": [16, 32],
+    "min_samples_leaf": [8, 15, 25],
+    "learning_rate": [0.02, 0.04],
+    "use_interactions": [false, true]
+  },
+  "catboost_grid": {
+    "depth": [3, 4],
+    "iterations": [200, 350, 500],
+    "learning_rate": [0.03, 0.05],
+    "l2_leaf_reg": [3, 5, 10],
+    "use_monotone": [false, true]
+  }
+}
