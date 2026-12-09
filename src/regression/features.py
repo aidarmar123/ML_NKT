@@ -27,11 +27,15 @@ from src.regression.data import (
     P_RES,
     P_WH,
     PH,
+    PLAST,
+    PUMP_DEPTH,
     REG_CATS,
     REG_CORE_8,
     SO4,
     TEMP,
+    WATER_DENS,
     WC,
+    WELL_DEPTH,
     assert_no_forbidden_regression_columns,
 )
 
@@ -39,6 +43,25 @@ R1_EXT_BASE: tuple[str, ...] = (*REG_CORE_8, MG, NA_K, CO2_MOL, P_WH, P_RES)
 R1_EXT_DERIVED: tuple[str, ...] = ("pco2_wh", "pco2_res")
 R1_EXT_FEATURES: tuple[str, ...] = (*R1_EXT_BASE, *R1_EXT_DERIVED)
 R1_WITH_ZEROS_FEATURES: tuple[str, ...] = (*R1_EXT_FEATURES, SO4, CO3)
+
+# Compact physics-informed feature set (Fang et al. 2023 + De Waard-Milliams + wellbore geometry).
+R_COMPACT_DERIVED: tuple[str, ...] = ("dp_wellbore", "dwm_log10_cr")
+R_COMPACT_FEATURES: tuple[str, ...] = (
+    P_RES,
+    P_WH,
+    PUMP_DEPTH,
+    WELL_DEPTH,
+    TEMP,
+    PH,
+    WC,
+    FLOW,
+    CL,
+    HCO3,
+    CA,
+    CO2_MOL,
+    *R_COMPACT_DERIVED,
+)
+ALL_DERIVED: frozenset[str] = frozenset((*R1_EXT_DERIVED, *R_COMPACT_DERIVED))
 
 LOG1P_REG_FEATURES: frozenset[str] = frozenset(
     (FLOW, CO2, CL, HCO3, CA, MG, NA_K, SO4, CO3, P_WH, P_RES, CO2_MOL, "pco2_wh", "pco2_res")
@@ -58,6 +81,8 @@ def resolve_feature_set(feature_set: str | tuple[str, ...]) -> tuple[str, ...]:
         return R1_EXT_FEATURES
     if feature_set == "R1_ext_with_zeros":
         return R1_WITH_ZEROS_FEATURES
+    if feature_set == "R_compact":
+        return R_COMPACT_FEATURES
     raise ValueError(f"Unknown regression feature set: {feature_set}")
 
 
@@ -83,9 +108,14 @@ class RegressionFeatureBuilder(BaseEstimator, TransformerMixin):
         if not isinstance(X, pd.DataFrame):
             raise TypeError("RegressionFeatureBuilder expects a pandas DataFrame")
         assert_no_forbidden_regression_columns(X, allow_hierarchy=True)
-        needed = set(self._target_columns()) - set(R1_EXT_DERIVED)
-        if set(R1_EXT_DERIVED) & set(self._target_columns()):
+        cols = set(self._target_columns())
+        needed = cols - set(ALL_DERIVED)
+        if set(R1_EXT_DERIVED) & cols:
             needed |= {P_WH, P_RES, CO2_MOL}
+        if "dp_wellbore" in cols:
+            needed |= {P_WH, P_RES}
+        if "dwm_log10_cr" in cols:
+            needed |= {TEMP, P_RES, CO2_MOL}
         missing = sorted(needed - set(X.columns))
         if missing:
             raise ValueError(f"Missing required features for {self.feature_set}: {missing}")
@@ -103,12 +133,22 @@ class RegressionFeatureBuilder(BaseEstimator, TransformerMixin):
                 p_res = pd.to_numeric(X[P_RES], errors="raise").astype(float)
                 co2_m = pd.to_numeric(X[CO2_MOL], errors="raise").astype(float)
                 out[col] = (p_res.where(p_res.gt(0)) * co2_m.where(co2_m.ge(0)) / 100.0).astype(float)
+            elif col == "dp_wellbore":
+                p_res = pd.to_numeric(X[P_RES], errors="raise").astype(float)
+                p_wh = pd.to_numeric(X[P_WH], errors="raise").astype(float)
+                out[col] = (p_res - p_wh).where(p_res.notna() & p_wh.gt(0.1)).astype(float)
+            elif col == "dwm_log10_cr":
+                temp_k = pd.to_numeric(X[TEMP], errors="raise").astype(float) + 273.15
+                p_res_bar = pd.to_numeric(X[P_RES], errors="raise").astype(float) * 1.01325
+                co2_m = pd.to_numeric(X[CO2_MOL], errors="raise").astype(float)
+                pco2_bar = (p_res_bar.where(p_res_bar.gt(0)) * co2_m.where(co2_m.ge(0)) / 100.0).clip(lower=1e-5)
+                out[col] = (5.8 - 1710.0 / temp_k.where(temp_k.gt(0)) + 0.67 * np.log10(pco2_bar)).astype(float)
             elif col in REG_CATS:
                 out[col] = X[col].where(X[col].notna(), MISSING_CATEGORY).astype(str).str.strip()
             else:
                 out[col] = pd.to_numeric(X[col], errors="raise").astype(float)
-        # Hard anti-leakage guarantee: Track A output never exposes DO or FIELD.
-        assert DO not in out.columns and FIELD not in out.columns
+        # Hard anti-leakage guarantee: Track A output never exposes DO, FIELD, or PLAST.
+        assert DO not in out.columns and FIELD not in out.columns and PLAST not in out.columns
         return out
 
 

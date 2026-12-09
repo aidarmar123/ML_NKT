@@ -12,6 +12,7 @@ from scripts.prepare_regression import (
     FIELD,
     NNO_COL,
     PARTS,
+    PLAST,
     REG_CATS,
     REG_COLUMNS,
     REG_CORE_8,
@@ -26,9 +27,9 @@ from scripts.prepare_regression import (
 
 # Exact column symbols derived from scripts.prepare_regression (zero manual string duplication).
 WC, FLOW, TEMP, PH, CO2, CL, HCO3, CA = REG_CORE_8
-MG, NA_K, SO4, CO3, P_WH, P_RES, CO2_MOL = REG_EXTRA_NUM
+MG, NA_K, SO4, CO3, P_WH, P_RES, CO2_MOL, WELL_DEPTH, PUMP_DEPTH, WATER_DENS = REG_EXTRA_NUM
 ESP_MODE = REG_CATS[0]
-HIERARCHY_COLS: tuple[str, ...] = (DO, FIELD)
+HIERARCHY_COLS: tuple[str, ...] = (DO, FIELD, PLAST)
 INPUT_COLUMNS_FULL: tuple[str, ...] = (*HIERARCHY_COLS, *REG_FEATURES)
 MISSING_CATEGORY = "__MISSING__"
 
@@ -55,7 +56,6 @@ FORBIDDEN_REGRESSION_COLUMNS: frozenset[str] = frozenset(
         "Газовый фактор м3/т",
         "№",
         "Куст",
-        "Пласт",
     }
 )
 
@@ -103,14 +103,14 @@ def load_regression_split(
     part: str,
     data_dir: Path | str = ROOT / "data",
 ) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
-    """Load train/validation/test from data/regression with strict 20-column schema checks."""
+    """Load train/validation/test from data/regression with strict schema checks."""
     if part not in PARTS:
         raise ValueError(f"Unknown split '{part}', expected one of {PARTS}")
     path = Path(data_dir) / "regression" / f"{part}.csv"
     df = pd.read_csv(
         path,
         encoding="utf-8-sig",
-        dtype={WELL: str, DO: str, FIELD: str, **{c: str for c in REG_CATS}},
+        dtype={WELL: str, DO: str, FIELD: str, PLAST: str, **{c: str for c in REG_CATS}},
         keep_default_na=True,
     )
     if tuple(df.columns) != REG_COLUMNS:
@@ -132,7 +132,7 @@ def load_regression_inference_csv(path: Path | str) -> tuple[pd.DataFrame, pd.Se
     df = pd.read_csv(
         Path(path),
         encoding="utf-8-sig",
-        dtype={WELL: str, DO: str, FIELD: str, **{c: str for c in REG_CATS}},
+        dtype={WELL: str, DO: str, FIELD: str, PLAST: str, **{c: str for c in REG_CATS}},
         keep_default_na=True,
     )
     if WELL in df.columns:
