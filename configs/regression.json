@@ -1,0 +1,37 @@
+{
+  "version": "v1",
+  "random_seed": 42,
+  "cv_seeds": [42, 43, 44, 45, 46],
+  "cv_splits": 5,
+  "bootstrap_iters": 4000,
+  "bootstrap_seed": 42,
+  "data_dir": "data",
+  "outlier_cap_mm_yr": 25.0,
+  "interval_alpha": 0.20,
+  "ridge_alphas": [1.0, 3.0, 10.0, 30.0, 100.0],
+  "huber_grid": {
+    "alpha": [0.1, 1.0, 10.0, 30.0],
+    "epsilon": [1.15, 1.35]
+  },
+  "quantile_alphas": [0.01, 0.05, 0.2, 0.5],
+  "catboost_grid": {
+    "depth": [2, 3],
+    "iterations": [100, 200],
+    "learning_rate": [0.03, 0.05],
+    "l2_leaf_reg": [10.0, 30.0]
+  },
+  "hier_eb_grid": {
+    "m_field": [0.5, 1.0, 2.0, 3.0, 5.0],
+    "m_do": [1.0, 2.0, 5.0],
+    "stat": ["mean", "median", "trimmed_mean"]
+  },
+  "hier_resid_alphas": [0.5, 1.0, 5.0, 10.0],
+  "hier_resid_candidates": [
+    "Cl-",
+    "рН воды, ед",
+    "Температура пластовая, оC",
+    "Ca2+",
+    "HCO3-",
+    "CO2, % мол,"
+  ]
+}
