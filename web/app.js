@@ -4,15 +4,18 @@ const state = {
   predictions: new Map(),
   predictionSource: '',
   mode: 'fact', // 'fact' | 'model'
+  hasRegression: false,
   elapsedMs: null,
   threshold: null,
   redThreshold: null,
   server: {
     online: false,
     modelLoaded: false,
+    regModelLoaded: false,
     threshold: null,
     redThreshold: null,
-    error: ''
+    error: '',
+    regError: ''
   },
   sort: { key: 'rank', dir: 'asc' },
   page: 1,
@@ -119,7 +122,7 @@ function parseCSV(text) {
   return { headers, rows };
 }
 
-/* ---------- Data & ML_NKT v2 Contract ---------- */
+/* ---------- Data & ML_NKT (cls + reg) Contract ---------- */
 
 function normalizeZone(rawZone, predLabel, prob, threshold) {
   if (rawZone !== undefined && rawZone !== null && String(rawZone).trim() !== '') {
@@ -161,11 +164,18 @@ function normalizePrediction(record) {
   const redThreshold = toNumber(record.red_threshold);
   const rank = toNumber(record.risk_rank ?? record.rank);
   const zone = normalizeZone(record.risk_zone ?? record.zone, predLabel, prob, threshold);
-  const explanation = String(record.top_features_explanation ?? record.explanation ?? '').trim();
+  const explanation = String(record.top_features_explanation ?? '').trim();
   const topFactors = Array.isArray(record.top_factors) && record.top_factors.length
     ? record.top_factors
     : parseFactorsString(explanation);
   const recommendation = String(record.recommendation || RECOMMENDATIONS[zone] || '').trim();
+
+  // Regression fields (src/regression/predict.py)
+  const predRate = toNumber(record.pred_rate_mm_yr ?? record.pred_corrosion_rate_mm_yr);
+  const predP10 = toNumber(record.pred_p10_mm_yr);
+  const predP90 = toNumber(record.pred_p90_mm_yr);
+  const predictionRegime = record.prediction_regime ? String(record.prediction_regime).trim() : '';
+  const rateExplanation = String(record.rate_explanation ?? (predRate !== null ? record.explanation ?? '' : '')).trim();
 
   return {
     well: String(well).trim(),
@@ -178,7 +188,11 @@ function normalizePrediction(record) {
     explanation,
     topFactors,
     recommendation,
-    predRate: toNumber(record.pred_corrosion_rate_mm_yr)
+    predRate,
+    predP10,
+    predP90,
+    predictionRegime,
+    rateExplanation
   };
 }
 
@@ -201,9 +215,12 @@ function parseLocalRow(row, keys, idx) {
 }
 
 function getRowMetrics(row) {
-  if (row.prediction) {
-    const p = row.prediction;
-    const pct = p.prob !== null ? Math.round(p.prob * 1000) / 10 : null;
+  const p = row.prediction;
+  const displayRate = (p && p.predRate !== null) ? p.predRate : row.rate;
+  const isRatePredicted = Boolean(p && p.predRate !== null);
+
+  if (p && p.prob !== null) {
+    const pct = Math.round(p.prob * 1000) / 10;
     const zoneMap = {
       red: { label: 'Красная зона', pill: 'pill-red', riskClass: 'risk-red', order: 1 },
       yellow: { label: 'Жёлтая зона', pill: 'pill-yellow', riskClass: 'risk-yellow', order: 2 },
@@ -224,78 +241,93 @@ function getRowMetrics(row) {
       recommendation: p.recommendation || RECOMMENDATIONS[p.zone] || RECOMMENDATIONS.unknown,
       threshold: p.threshold,
       redThreshold: p.redThreshold,
+      displayRate,
+      isRatePredicted,
+      predP10: p.predP10,
+      predP90: p.predP90,
+      predictionRegime: p.predictionRegime,
+      rateExplanation: p.rateExplanation,
       isModel: true
     };
   }
 
-  // Fallback fact/demo mode when API is offline
+  // Fallback fact/demo mode
+  const base = {
+    rank: null,
+    explanation: '',
+    topFactors: [],
+    threshold: null,
+    redThreshold: null,
+    displayRate,
+    isRatePredicted,
+    predP10: p?.predP10 ?? null,
+    predP90: p?.predP90 ?? null,
+    predictionRegime: p?.predictionRegime ?? '',
+    rateExplanation: p?.rateExplanation ?? '',
+    isModel: false
+  };
+
   if (row.corrosion === 1) {
-    const demoPct = Math.min(98, Math.max(65, Math.round((row.rate || 4) * 7 + 65)));
     return {
-      riskPct: demoPct,
+      ...base,
+      riskPct: Math.min(98, Math.max(65, Math.round((row.rate || 4) * 7 + 65))),
       zone: 'red',
       statusLabel: 'Коррозия выявлена',
       pillClass: 'pill-red',
       riskClass: 'risk-red',
       zoneOrder: 1,
-      rank: null,
-      explanation: '',
-      topFactors: [],
-      recommendation: RECOMMENDATIONS.red,
-      threshold: null,
-      redThreshold: null,
-      isModel: false
+      recommendation: RECOMMENDATIONS.red
     };
   }
   if (row.corrosion === 0) {
-    const demoPct = Math.max(4, Math.round((row.rate || 0) * 4 + 7));
     return {
-      riskPct: demoPct,
+      ...base,
+      riskPct: Math.max(4, Math.round((row.rate || 0) * 4 + 7)),
       zone: 'green',
       statusLabel: 'Не зафиксирована',
       pillClass: 'pill-green',
       riskClass: 'risk-green',
       zoneOrder: 3,
-      rank: null,
-      explanation: '',
-      topFactors: [],
-      recommendation: RECOMMENDATIONS.green,
-      threshold: null,
-      redThreshold: null,
-      isModel: false
+      recommendation: RECOMMENDATIONS.green
     };
   }
   return {
+    ...base,
     riskPct: null,
     zone: 'unknown',
     statusLabel: 'Нет данных',
     pillClass: 'pill-muted',
     riskClass: '',
     zoneOrder: 4,
-    rank: null,
-    explanation: '',
-    topFactors: [],
-    recommendation: RECOMMENDATIONS.unknown,
-    threshold: null,
-    redThreshold: null,
-    isModel: false
+    recommendation: RECOMMENDATIONS.unknown
   };
 }
 
 function mergePredictions() {
-  let matched = 0;
+  let matchedCls = 0;
+  let matchedReg = 0;
   state.rows.forEach(row => {
     const pred = state.predictions.get(row.well) || null;
     row.prediction = pred;
-    if (pred) matched += 1;
+    if (pred && pred.prob !== null) matchedCls += 1;
+    if (pred && pred.predRate !== null) matchedReg += 1;
   });
-  state.mode = matched > 0 ? 'model' : 'fact';
+  state.mode = matchedCls > 0 ? 'model' : 'fact';
+  state.hasRegression = matchedReg > 0;
 }
 
 function applyManualPredictions(records, sourceName) {
-  const next = new Map();
+  const next = new Map(state.predictions);
   records.map(normalizePrediction).filter(Boolean).forEach(p => {
-    next.set(p.well, p);
+    const prev = next.get(p.well);
+    if (prev) {
+      next.set(p.well, {
+        ...prev,
+        ...Object.fromEntries(Object.entries(p).filter(([, v]) => v !== null && v !== '' && !(Array.isArray(v) && !v.length)))
+      });
+    } else {
+      next.set(p.well, p);
+    }
   });
   state.predictions = next;
   state.predictionSource = sourceName;
@@ -316,17 +348,21 @@ async function checkServerHealth() {
     state.server = {
       online: true,
       modelLoaded: Boolean(data.model_loaded),
+      regModelLoaded: Boolean(data.reg_model_loaded),
       threshold: data.threshold ?? null,
       redThreshold: data.red_threshold ?? null,
-      error: data.error || ''
+      error: data.error || '',
+      regError: data.reg_error || ''
     };
   } catch (err) {
     state.server = {
       online: false,
       modelLoaded: false,
+      regModelLoaded: false,
       threshold: null,
       redThreshold: null,
-      error: err.message
+      error: err.message,
+      regError: ''
     };
   }
   renderStatus();
@@ -353,6 +389,7 @@ async function uploadFileToServer(file) {
     state.fileName = file.name;
     state.predictionSource = `FastAPI (${base})`;
     state.mode = 'model';
+    state.hasRegression = Boolean(payload.reg_model_loaded);
     state.elapsedMs = payload.elapsed_ms ?? null;
     state.threshold = payload.threshold ?? null;
     state.redThreshold = payload.red_threshold ?? null;
@@ -420,11 +457,15 @@ function renderStatus() {
 
   if (srv.online && srv.modelLoaded) {
     $('modelStatusDot').className = 'dot dot-green';
-    $('modelStatusTitle').textContent = 'Модель ML_NKT активна';
+    $('modelStatusTitle').textContent = srv.regModelLoaded
+      ? 'Модели: риск + скорость'
+      : 'Модель риска активна';
     const thrText = srv.threshold !== null
       ? `Пороги: жёлт. ${Math.round(srv.threshold * 100)}% / красн. ${Math.round((srv.redThreshold ?? srv.threshold) * 100)}%`
-      : 'Локальный FastAPI готов к расчёту.';
-    $('modelStatusDesc').textContent = thrText;
+      : 'FastAPI готов к расчёту.';
+    $('modelStatusDesc').textContent = srv.regModelLoaded
+      ? `${thrText} · Регрессия скорости подключена.`
+      : `${thrText} · Регрессия не загружена.`;
   } else if (srv.online && !srv.modelLoaded) {
     $('modelStatusDot').className = 'dot dot-warn';
     $('modelStatusTitle').textContent = 'Сервер без модели';
@@ -438,7 +479,9 @@ function renderStatus() {
   }
 
   const badge = $('modeBadge');
-  badge.textContent = isModel ? 'Прогноз ML_NKT' : 'Факт / Демо';
+  badge.textContent = isModel
+    ? (state.hasRegression ? 'ML_NKT: риск + скорость' : 'Прогноз ML_NKT')
+    : 'Факт / Демо';
   badge.className = `badge ${isModel ? 'badge-model' : ''}`;
 
   $('donutSub').textContent = isModel
@@ -470,7 +513,7 @@ function renderKPIsAndDonut() {
     else if (m.zone === 'yellow') yellow += 1;
     else if (m.zone === 'green') green += 1;
     else unknown += 1;
-    if (row.rate !== null) rates.push(row.rate);
+    if (m.displayRate !== null) rates.push(m.displayRate);
   });
 
   const avgRate = rates.length ? (rates.reduce((a, b) => a + b, 0) / rates.length) : null;
@@ -486,7 +529,9 @@ function renderKPIsAndDonut() {
   $('kpiMedium').textContent = total ? yellow : '—';
   $('kpiMediumSub').textContent = isModel ? `${Math.round((yellow / (total || 1)) * 100)}% от фонда` : 'Появится с моделью';
 
+  $('kpiRateLabel').textContent = state.hasRegression ? 'Скорость коррозии (прогноз)' : 'Скорость коррозии (факт)';
   $('kpiAvgRate').textContent = avgRate !== null ? avgRate.toFixed(2) : '—';
+  $('kpiRateSub').textContent = state.hasRegression ? 'ср. прогноз, мм/год' : 'ср., мм/год (справочно)';
 
   $('donutTotal').textContent = total || '—';
   $('legRedName').textContent = isModel ? 'Красная зона' : 'Коррозия выявлена';
@@ -608,7 +653,7 @@ function getFilteredSortedRows() {
       case 'zone':
         return (ma.zoneOrder - mb.zoneOrder) * mult;
       case 'rate':
-        return ((a.rate ?? -1) - (b.rate ?? -1)) * mult;
+        return ((ma.displayRate ?? -1) - (mb.displayRate ?? -1)) * mult;
       case 'field':
         return a.field.localeCompare(b.field, 'ru') * mult;
       case 'depth':
@@ -647,9 +692,18 @@ function renderTable() {
     const m = getRowMetrics(row);
     const rankStr = m.rank !== null ? `#${m.rank}` : '—';
     const riskStr = m.riskPct !== null ? `${m.riskPct}%` : '—';
-    const rateStr = row.rate !== null ? row.rate.toFixed(2) : 'н/д';
     const depthStr = row.depth !== null ? row.depth.toLocaleString('ru-RU') : '—';
     const factorsStr = m.explanation || '—';
+
+    let rateHtml = 'н/д';
+    if (m.isRatePredicted) {
+      const rangeStr = (m.predP10 !== null && m.predP90 !== null)
+        ? ` <span style="color:var(--text-muted);font-size:10px">[${m.predP10.toFixed(1)}–${m.predP90.toFixed(1)}]</span>`
+        : '';
+      rateHtml = `${m.displayRate.toFixed(2)}${rangeStr}`;
+    } else if (m.displayRate !== null) {
+      rateHtml = m.displayRate.toFixed(2);
+    }
 
     return `
       <tr data-row-index="${row.index}">
@@ -657,7 +711,7 @@ function renderTable() {
         <td class="well-id mono">${escapeHtml(row.well)}</td>
         <td class="mono risk-val ${m.riskClass}">${riskStr}</td>
         <td><span class="pill ${m.pillClass}">${m.statusLabel}</span></td>
-        <td class="mono">${rateStr}</td>
+        <td class="mono">${rateHtml}</td>
         <td>${escapeHtml(row.field)}</td>
         <td class="mono">${depthStr}</td>
         <td class="factors-cell" title="${escapeHtml(factorsStr)}">${escapeHtml(factorsStr)}</td>
@@ -701,6 +755,15 @@ function openWellModal(rowIndex) {
   if (!row) return;
   const m = getRowMetrics(row);
 
+  const predRateBlock = m.isRatePredicted
+    ? `${m.displayRate.toFixed(2)} мм/год` +
+      (m.predP10 !== null && m.predP90 !== null ? ` (${m.predP10.toFixed(2)}–${m.predP90.toFixed(2)})` : '')
+    : 'не рассчитан';
+
+  const rateExplHtml = m.rateExplanation
+    ? `<div class="rec-box"><span>Пояснение модели скорости (${escapeHtml(m.predictionRegime || 'regression')})</span><p style="margin:0;font-size:12px">${escapeHtml(m.rateExplanation)}</p></div>`
+    : '';
+
   $('modalWellTitle').textContent = `Скважина ${row.well}`;
   $('modalWellBody').innerHTML = `
     <div class="detail-grid">
@@ -721,18 +784,19 @@ function openWellModal(rowIndex) {
         <strong class="mono">${m.rank !== null ? '#' + m.rank : '—'}</strong>
       </div>
       <div class="detail-item">
-        <span>Скорость коррозии (факт)</span>
-        <strong class="mono">${row.rate !== null ? row.rate.toFixed(2) + ' мм/год' : 'н/д'}</strong>
+        <span>Прогноз скорости (p10–p90)</span>
+        <strong class="mono">${predRateBlock}</strong>
       </div>
       <div class="detail-item">
-        <span>Глубина скважины</span>
-        <strong class="mono">${row.depth !== null ? row.depth.toLocaleString('ru-RU') + ' м' : '—'}</strong>
+        <span>Факт. скорость / Глубина</span>
+        <strong class="mono">${row.rate !== null ? row.rate.toFixed(2) + ' мм/год' : 'н/д'} · ${row.depth !== null ? row.depth.toLocaleString('ru-RU') + ' м' : '—'}</strong>
       </div>
     </div>
     <div class="detail-explanation">
-      <span>Ключевые факторы модели (SHAP)</span>
+      <span>Ключевые факторы риска (SHAP)</span>
       ${renderFactorChipsHtml(m.topFactors, m.explanation)}
     </div>
+    ${rateExplHtml}
     <div class="rec-box">
       <span>Рекомендация по зоне</span>
       <strong>${escapeHtml(m.recommendation)}</strong>
@@ -833,7 +897,11 @@ $('wellModal').addEventListener('click', e => {
 $('exportBtn').addEventListener('click', () => {
   const rows = getFilteredSortedRows();
   if (!rows.length) return;
-  const header = ['Приоритет', 'Скважина', 'Риск, %', 'Зона / Статус', 'Скорость (факт), мм/год', 'Месторождение', 'Глубина, м', 'Факторы', 'Рекомендация'];
+  const header = [
+    'Приоритет', 'Скважина', 'Риск, %', 'Зона / Статус',
+    'Прогноз скорости, мм/год', 'p10, мм/год', 'p90, мм/год',
+    'Факт. скорость, мм/год', 'Месторождение', 'Глубина, м', 'Факторы', 'Рекомендация'
+  ];
   const body = rows.map(row => {
     const m = getRowMetrics(row);
     return [
@@ -841,6 +909,9 @@ $('exportBtn').addEventListener('click', () => {
       row.well,
       m.riskPct ?? '',
       m.statusLabel,
+      m.isRatePredicted ? m.displayRate.toFixed(2) : '',
+      m.predP10 !== null ? m.predP10.toFixed(2) : '',
+      m.predP90 !== null ? m.predP90.toFixed(2) : '',
       row.rate ?? '',
       row.field,
       row.depth ?? '',
@@ -868,7 +939,7 @@ $('saveApiBtn').addEventListener('click', async () => {
   else localStorage.removeItem('corrosionApiBase');
   const srv = await checkServerHealth();
   $('apiFeedback').textContent = srv.online
-    ? (srv.modelLoaded ? 'Подключено: модель активна.' : `Сервер онлайн, но модель не загружена (${srv.error}).`)
+    ? (srv.modelLoaded ? `Подключено (риск: да, скорость: ${srv.regModelLoaded ? 'да' : 'нет'}).` : `Сервер онлайн, но модель не загружена (${srv.error}).`)
     : `Сервер недоступен (${srv.error}).`;
 });
 
@@ -876,19 +947,17 @@ $('checkApiBtn').addEventListener('click', async () => {
   $('apiFeedback').textContent = 'Проверка...';
   const srv = await checkServerHealth();
   $('apiFeedback').textContent = srv.online
-    ? (srv.modelLoaded ? 'Сервер онлайн, model.joblib загружен.' : `Сервер онлайн, но: ${srv.error}`)
+    ? `Онлайн · классификация: ${srv.modelLoaded ? 'ОК' : 'нет'} · регрессия: ${srv.regModelLoaded ? 'ОК' : 'нет'}`
     : `Нет связи с сервером (${srv.error}).`;
 });
 
 $('reloadModelBtn').addEventListener('click', async () => {
-  $('apiFeedback').textContent = 'Перезагрузка модели...';
+  $('apiFeedback').textContent = 'Перезагрузка моделей...';
   try {
     const res = await fetch(`${getApiBase()}/reload-model`, { method: 'POST' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     await checkServerHealth();
-    $('apiFeedback').textContent = state.server.modelLoaded
-      ? 'Модель успешно перезагружена.'
-      : `Модель не найдена: ${state.server.error}`;
+    $('apiFeedback').textContent = `Готово · классификация: ${state.server.modelLoaded ? 'ОК' : 'нет'} · регрессия: ${state.server.regModelLoaded ? 'ОК' : 'нет'}`;
   } catch (err) {
     $('apiFeedback').textContent = `Ошибка: ${err.message}`;
   }

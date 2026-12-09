@@ -89,9 +89,9 @@
             <span class="kpi-sub" id="kpiMediumSub">Доступно с моделью</span>
           </article>
           <article class="kpi-card">
-            <span class="kpi-label">Скорость коррозии (факт)</span>
+            <span class="kpi-label" id="kpiRateLabel">Скорость коррозии</span>
             <strong class="kpi-value mono" id="kpiAvgRate">—</strong>
-            <span class="kpi-sub">ср., мм/год (справочно)</span>
+            <span class="kpi-sub" id="kpiRateSub">ср., мм/год (факт)</span>
           </article>
         </div>
 
@@ -178,7 +178,7 @@
                   <th data-sort="well" class="sortable">Скважина <span class="sort-ind"></span></th>
                   <th data-sort="risk" class="sortable">Риск, % <span class="sort-ind"></span></th>
                   <th data-sort="zone" class="sortable">Зона / Статус <span class="sort-ind"></span></th>
-                  <th data-sort="rate" class="sortable">Скорость (факт) <span class="sort-ind"></span></th>
+                  <th data-sort="rate" class="sortable">Скорость, мм/год <span class="sort-ind"></span></th>
                   <th data-sort="field" class="sortable">Месторождение <span class="sort-ind"></span></th>
                   <th data-sort="depth" class="sortable">Глубина, м <span class="sort-ind"></span></th>
                   <th>Ключевые факторы</th>
@@ -261,7 +261,7 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Контракт ответа ML_NKT v2</h2>
+                <h2>Контракт ответа ML_NKT (cls + reg)</h2>
                 <span class="card-sub">Соответствует server.py + src/predict.py</span>
               </div>
             </div>
@@ -277,7 +277,11 @@
   "recommendation": "Срочный осмотр НКТ / усиленное ингибирование",
   "top_factors": [
     { "feature": "Cредняя обводненность, %", "shap_value": 0.42 }
-  ]
+  ],
+  "pred_rate_mm_yr": 2.45,
+  "pred_p10_mm_yr": 1.18,
+  "pred_p90_mm_yr": 4.92,
+  "prediction_regime": "known_field"
 }</pre>
             </div>
           </div>
