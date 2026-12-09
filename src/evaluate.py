@@ -121,13 +121,33 @@ def compute_topk_metrics(
     }
 
 
+def select_oof_best_f1_threshold(
+    y_true: np.ndarray | pd.Series,
+    oof_probs: np.ndarray,
+) -> float:
+    """Select F1-maximizing threshold strictly on train OOF predictions (zero val/test leakage)."""
+    y = np.asarray(y_true, dtype=int)
+    p = np.asarray(oof_probs, dtype=float)
+    candidates = np.unique(np.concatenate([p, np.linspace(0.10, 0.70, 121)]))
+    best_t = 0.5
+    best_key = (-1.0, -1.0, 0.0)
+    for t in candidates:
+        m = compute_threshold_metrics(y, p, float(t))
+        key = (round(m["f1"], 12), round(m["precision"], 12), -float(t))
+        if key > best_key:
+            best_key = key
+            best_t = float(t)
+    return best_t
+
+
 def select_operating_points(
     y_true: np.ndarray | pd.Series,
     probs: np.ndarray,
     budget_fractions: tuple[float, ...] = (0.15, 0.25, 0.35),
     recall_targets: tuple[float, ...] = (0.75, 0.85, 0.90, 0.95),
+    oof_f1_threshold: float | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Select all operating thresholds strictly on validation (TZ 6 Level 2.4 + F2/cost modes)."""
+    """Select operating thresholds on validation + evaluate train-OOF F1 threshold without leakage."""
     y = np.asarray(y_true, dtype=int)
     p = np.asarray(probs, dtype=float)
     candidates = np.unique(np.concatenate([p, np.array([0.0])]))
@@ -156,11 +176,13 @@ def select_operating_points(
                 best_metrics = m
         points[key] = best_metrics if best_metrics is not None else compute_threshold_metrics(y, p, 0.0)
 
-    # Asymmetric-cost F2-maximizing and 5x FN cost-minimizing thresholds.
+    # Asymmetric-cost F2-maximizing, 5x FN cost-minimizing, Val best-F1, and leak-free OOF best-F1.
     all_m = [compute_threshold_metrics(y, p, float(t)) for t in candidates]
     points["best_f2"] = max(all_m, key=lambda m: (round(m["f2"], 12), round(m["recall"], 12), -m["threshold"]))
     points["min_cost_5x"] = min(all_m, key=lambda m: (5 * m["fn"] + m["fp"], -m["recall"], m["threshold"]))
     points["best_f1"] = max(all_m, key=lambda m: (round(m["f1"], 12), -m["threshold"]))
+    if oof_f1_threshold is not None:
+        points["oof_best_f1"] = compute_threshold_metrics(y, p, float(oof_f1_threshold))
     return points
 
 
@@ -296,6 +318,7 @@ def run_repeated_group_cv(
 
     summary: dict[str, Any] = {
         "oof_probs_mean": oof_stack.mean(axis=0),
+        "oof_stack": oof_stack,
         "repeat_metrics": repeat_metrics,
     }
     for key in ("ap", "roc_auc", "brier", "log_loss"):

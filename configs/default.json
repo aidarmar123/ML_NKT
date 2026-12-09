@@ -1,5 +1,5 @@
 {
-  "version": "v2",
+  "version": "v3",
   "random_seed": 42,
   "cv_seeds": [42, 43, 44, 45, 46],
   "cv_splits": 5,
@@ -7,13 +7,13 @@
   "bootstrap_seed": 42,
   "data_dir": "data",
   "feature_sets": ["F0", "F1"],
-  "primary_threshold_mode": "recall_95",
+  "primary_threshold_mode": "oof_best_f1",
   "red_threshold_mode": "top_25",
   "budget_fractions": [0.15, 0.25, 0.35],
   "recall_targets": [0.75, 0.85, 0.90, 0.95],
   "rounding_audit_max_drop": 0.05,
-  "ebm_interaction_top_k": 4,
-  "catboost_monotone_top_k": 6,
+  "ebm_interaction_top_k": 2,
+  "catboost_monotone_top_k": 4,
   "catboost_bag_seeds": 5,
   "logreg_grid": {
     "C": [0.03, 0.1, 0.3, 1.0, 3.0, 10.0],
@@ -22,10 +22,10 @@
     "class_weight": [null]
   },
   "ebm_grid": {
-    "outer_bags": [16],
+    "outer_bags": [8],
     "max_bins": [16, 32],
-    "min_samples_leaf": [8, 15, 25],
-    "learning_rate": [0.02, 0.04],
+    "min_samples_leaf": [8, 15],
+    "learning_rate": [0.04],
     "use_interactions": [false, true]
   },
   "catboost_grid": {
@@ -34,5 +34,34 @@
     "learning_rate": [0.03, 0.05],
     "l2_leaf_reg": [3, 5, 10],
     "use_monotone": [false, true]
-  }
+  },
+  "rf_grid": {
+    "n_estimators": [400],
+    "max_depth": [6, 8, 10],
+    "min_samples_leaf": [2, 3, 5],
+    "max_features": ["sqrt", 0.5]
+  },
+  "xgboost_grid": {
+    "n_estimators": [200, 300],
+    "max_depth": [2, 3, 4],
+    "learning_rate": [0.03],
+    "min_child_weight": [3.0, 5.0],
+    "subsample": [0.8],
+    "colsample_bytree": [0.8],
+    "reg_lambda": [5.0, 10.0],
+    "use_monotone": [false, true]
+  },
+  "tabpfn": {
+    "cv_n_estimators": 4,
+    "final_n_estimators": 8,
+    "device": "cpu"
+  },
+  "ensemble_candidates": [
+    {"key": "ens_cb_rf", "label": "SoftVoting: CatBoost + RF (50/50)", "weights": {"catboost": 0.50, "rf": 0.50}},
+    {"key": "ens_cb_tabpfn", "label": "SoftVoting: CatBoost + TabPFN v2 (40/60)", "weights": {"catboost": 0.40, "tabpfn": 0.60}},
+    {"key": "ens_cb_tabpfn_50", "label": "SoftVoting: CatBoost + TabPFN v2 (50/50)", "weights": {"catboost": 0.50, "tabpfn": 0.50}},
+    {"key": "ens_cb_rf_tabpfn", "label": "SoftVoting: CatBoost + RF + TabPFN v2 (35/25/40)", "weights": {"catboost": 0.35, "rf": 0.25, "tabpfn": 0.40}},
+    {"key": "ens_cb_xgb_tabpfn", "label": "SoftVoting: CatBoost + XGBoost + TabPFN v2 (35/20/45)", "weights": {"catboost": 0.35, "xgboost": 0.20, "tabpfn": 0.45}},
+    {"key": "ens_4way", "label": "SoftVoting: CatBoost + RF + XGBoost + TabPFN v2 (30/20/15/35)", "weights": {"catboost": 0.30, "rf": 0.20, "xgboost": 0.15, "tabpfn": 0.35}}
+  ]
 }
