@@ -1016,3 +1016,50 @@ body {
 .rec-box strong {
   font-size: 13px;
 }
+
+/* Validation Banner */
+.validation-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-line;
+  border: 1px solid var(--border);
+}
+.validation-banner[hidden] {
+  display: none;
+}
+.validation-banner.is-error {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+}
+.validation-banner.is-warn {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: #fcd34d;
+}
+[data-theme="light"] .validation-banner.is-error {
+  color: #991b1b;
+}
+[data-theme="light"] .validation-banner.is-warn {
+  color: #92400e;
+}
+.validation-close {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.8;
+  padding: 0 4px;
+}
+.validation-close:hover {
+  opacity: 1;
+}
