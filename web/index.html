@@ -62,16 +62,16 @@
             <input id="fileInput" type="file" accept=".csv,.xlsx,.xls" />
             <span>＋ Загрузить файл</span>
           </label>
-          <label class="btn btn-secondary" title="Если работаете без сервера — загрузите готовый CSV/JSON из predict.py">
-            <input id="predictionInput" type="file" accept=".csv,.json" />
-            <span>↥ Прогнозы CSV/JSON</span>
-          </label>
           <button class="btn btn-ghost" id="exportBtn" disabled title="Экспортировать текущую таблицу в CSV">↓ Экспорт CSV</button>
         </div>
       </header>
 
       <!-- VIEW 1: OVERVIEW & TABLE -->
       <section class="view active" id="view-overview">
+        <div class="validation-banner" id="validationBanner" hidden>
+          <div class="validation-content" id="validationContent"></div>
+          <button class="validation-close" id="validationClose" title="Скрыть">×</button>
+        </div>
         <div class="kpi-grid">
           <article class="kpi-card">
             <span class="kpi-label">Всего скважин</span>
@@ -178,7 +178,7 @@
                   <th data-sort="well" class="sortable">Скважина <span class="sort-ind"></span></th>
                   <th data-sort="risk" class="sortable">Риск, % <span class="sort-ind"></span></th>
                   <th data-sort="zone" class="sortable">Зона / Статус <span class="sort-ind"></span></th>
-                  <th data-sort="rate" class="sortable">Скорость, мм/год <span class="sort-ind"></span></th>
+                  <th data-sort="rate" class="sortable">Скорость (ML), мм/год <span class="sort-ind"></span></th>
                   <th data-sort="field" class="sortable">Месторождение <span class="sort-ind"></span></th>
                   <th data-sort="depth" class="sortable">Глубина, м <span class="sort-ind"></span></th>
                   <th>Ключевые факторы</th>

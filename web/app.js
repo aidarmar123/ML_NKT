@@ -86,6 +86,40 @@ function setLoading(open, title = 'Идёт расчёт моделью...') {
   $('loadingOverlay').classList.toggle('open', open);
 }
 
+function showValidationBanner(type, message) {
+  const el = $('validationBanner');
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    el.className = 'validation-banner';
+    $('validationContent').textContent = '';
+    return;
+  }
+  el.className = `validation-banner ${type === 'error' ? 'is-error' : 'is-warn'}`;
+  $('validationContent').textContent = message;
+  el.hidden = false;
+}
+
+const REQUIRED_CSV_COLS = [
+  'Ca2+', 'Mg2+', 'Na+ K+', 'Cl-', 'SO42-', 'HCO3-', 'CO32-',
+  'рН воды, ед', 'Cредняя обводненность, %', 'Cредний дебит по жидкости, м3',
+  'Температура пластовая, оC', 'Давление на устье, атм', 'Давление пластовое, атм',
+  'CО2, мг/л', 'CO2, % мол,', 'Режим работы ЭЦН', 'Диаметр НКТ'
+];
+
+function validateTableHeaders(headers) {
+  if (!headers || !headers.length) {
+    return 'Файл пустой или не содержит заголовков столбцов.';
+  }
+  const cleanSet = new Set(headers.map(h => String(h).trim()));
+  const missing = REQUIRED_CSV_COLS.filter(c => !cleanSet.has(c));
+  if (missing.length) {
+    return `Ошибка валидации таблицы: отсутствуют обязательные столбцы (${missing.length} шт.): ${missing.join(', ')}`;
+  }
+  return null;
+}
+
+
 function parseCSV(text) {
   const lines = text.replace(/^\ufeff/, '').split(/\r?\n/).filter(Boolean);
   if (!lines.length) return { headers: [], rows: [] };
@@ -216,8 +250,8 @@ function parseLocalRow(row, keys, idx) {
 
 function getRowMetrics(row) {
   const p = row.prediction;
-  const displayRate = (p && p.predRate !== null) ? p.predRate : row.rate;
   const isRatePredicted = Boolean(p && p.predRate !== null);
+  const displayRate = isRatePredicted ? p.predRate : null;
 
   if (p && p.prob !== null) {
     const pct = Math.round(p.prob * 1000) / 10;
@@ -408,6 +442,11 @@ async function uploadFileToServer(file) {
       };
     });
 
+    if (Array.isArray(payload.warnings) && payload.warnings.length) {
+      showValidationBanner('warn', 'Предупреждения валидации:\n• ' + payload.warnings.join('\n• '));
+    } else {
+      showValidationBanner(null, '');
+    }
     populateFieldFilter();
     renderAll();
   } finally {
@@ -430,6 +469,9 @@ async function loadFileLocally(file) {
     headers = rawRows.length ? Object.keys(rawRows[0]) : [];
   }
 
+  const valErr = validateTableHeaders(headers);
+  if (valErr) throw new Error(valErr);
+  showValidationBanner(null, '');
   state.fileName = file.name;
   state.elapsedMs = null;
   state.rows = rawRows
@@ -529,9 +571,9 @@ function renderKPIsAndDonut() {
   $('kpiMedium').textContent = total ? yellow : '—';
   $('kpiMediumSub').textContent = isModel ? `${Math.round((yellow / (total || 1)) * 100)}% от фонда` : 'Появится с моделью';
 
-  $('kpiRateLabel').textContent = state.hasRegression ? 'Скорость коррозии (прогноз)' : 'Скорость коррозии (факт)';
-  $('kpiAvgRate').textContent = avgRate !== null ? avgRate.toFixed(2) : '—';
-  $('kpiRateSub').textContent = state.hasRegression ? 'ср. прогноз, мм/год' : 'ср., мм/год (справочно)';
+  $('kpiRateLabel').textContent = 'Скорость коррозии (ML)';
+  $('kpiAvgRate').textContent = (state.hasRegression && avgRate !== null) ? avgRate.toFixed(2) : '—';
+  $('kpiRateSub').textContent = state.hasRegression ? 'ср. прогноз, мм/год' : 'Модель регрессии не активна';
 
   $('donutTotal').textContent = total || '—';
   $('legRedName').textContent = isModel ? 'Красная зона' : 'Коррозия выявлена';
@@ -695,14 +737,12 @@ function renderTable() {
     const depthStr = row.depth !== null ? row.depth.toLocaleString('ru-RU') : '—';
     const factorsStr = m.explanation || '—';
 
-    let rateHtml = 'н/д';
+    let rateHtml = '—';
     if (m.isRatePredicted) {
       const rangeStr = (m.predP10 !== null && m.predP90 !== null)
         ? ` <span style="color:var(--text-muted);font-size:10px">[${m.predP10.toFixed(1)}–${m.predP90.toFixed(1)}]</span>`
         : '';
       rateHtml = `${m.displayRate.toFixed(2)}${rangeStr}`;
-    } else if (m.displayRate !== null) {
-      rateHtml = m.displayRate.toFixed(2);
     }
 
     return `
@@ -848,24 +888,12 @@ $('fileInput').addEventListener('change', async e => {
       await loadFileLocally(file);
     }
   } catch (err) {
-    alert(`Ошибка обработки файла: ${err.message}`);
+    showValidationBanner('error', err.message);
   }
   e.target.value = '';
 });
 
-$('predictionInput').addEventListener('change', async e => {
-  const file = e.target.files[0];
-  if (!file) return;
-  try {
-    const text = await file.text();
-    const raw = file.name.toLowerCase().endsWith('.json') ? JSON.parse(text) : parseCSV(text).rows;
-    const records = Array.isArray(raw) ? raw : (raw.predictions || raw.rows || []);
-    applyManualPredictions(records, file.name);
-  } catch (err) {
-    alert(`Ошибка чтения прогнозов: ${err.message}`);
-  }
-  e.target.value = '';
-});
+$('validationClose')?.addEventListener('click', () => showValidationBanner(null, ''));
 
 $('searchInput').addEventListener('input', () => { state.page = 1; renderTable(); });
 $('zoneFilter').addEventListener('change', () => { state.page = 1; renderTable(); });
