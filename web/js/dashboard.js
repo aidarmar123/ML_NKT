@@ -38,6 +38,9 @@ export const state = {
     error: '',
   },
   sort: { key: 'rank', dir: 'asc' },
+  selectedField: 'all',
+  fieldOptions: [],
+  acActiveIndex: -1,
   page: 1,
   pageSize: 50,
 };
@@ -303,11 +306,169 @@ export async function uploadFile(file) {
 
 /* ---------- Rendering ---------- */
 
+function highlightMatch(text, query) {
+  const safe = escapeHtml(text);
+  if (!query) return safe;
+  const idx = text.toLowerCase().indexOf(query.toLowerCase());
+  if (idx === -1) return safe;
+  return (
+    escapeHtml(text.slice(0, idx)) +
+    `<mark>${escapeHtml(text.slice(idx, idx + query.length))}</mark>` +
+    escapeHtml(text.slice(idx + query.length))
+  );
+}
+
 function populateFieldFilter() {
-  const select = $('fieldFilter');
-  const fields = [...new Set(state.rows.map(r => r.field).filter(f => f && f !== '—'))].sort();
-  select.innerHTML = '<option value="all">Все месторождения</option>' +
-    fields.map(f => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join('');
+  const counts = new Map();
+  state.rows.forEach(r => {
+    const f = r.field;
+    if (!f || f === '—') return;
+    counts.set(f, (counts.get(f) || 0) + 1);
+  });
+  state.fieldOptions = [...counts.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0], 'ru'))
+    .map(([name, count]) => ({ name, count }));
+
+  if (state.selectedField !== 'all' && !counts.has(state.selectedField)) {
+    state.selectedField = 'all';
+  }
+  syncFieldFilterInput();
+}
+
+export function syncFieldFilterInput() {
+  const input = $('fieldFilterInput');
+  const clearBtn = $('fieldFilterClear');
+  if (!input) return;
+  if (state.selectedField === 'all') {
+    input.value = '';
+    if (clearBtn) clearBtn.hidden = true;
+  } else {
+    input.value = state.selectedField;
+    if (clearBtn) clearBtn.hidden = false;
+  }
+}
+
+export function selectFieldFilter(fieldValue) {
+  state.selectedField = fieldValue || 'all';
+  state.acActiveIndex = -1;
+  state.page = 1;
+  syncFieldFilterInput();
+  closeFieldDropdown();
+  renderTable();
+}
+
+export function closeFieldDropdown() {
+  const dd = $('fieldFilterDropdown');
+  if (dd) dd.hidden = true;
+  state.acActiveIndex = -1;
+}
+
+export function renderFieldDropdown(query = '') {
+  const dd = $('fieldFilterDropdown');
+  if (!dd) return;
+  const q = query.trim().toLowerCase();
+
+  const items = [];
+  if (!q || 'все месторождения'.includes(q)) {
+    items.push({ value: 'all', label: 'Все месторождения', count: state.rows.length });
+  }
+  state.fieldOptions.forEach(opt => {
+    if (!q || opt.name.toLowerCase().includes(q)) {
+      items.push({ value: opt.name, label: opt.name, count: opt.count });
+    }
+  });
+
+  if (!items.length) {
+    dd.innerHTML = '<div class="field-ac-empty">Месторождение не найдено</div>';
+    dd.hidden = false;
+    return;
+  }
+
+  dd.innerHTML = items.map((item, idx) => {
+    const isSel = state.selectedField === item.value;
+    const isAct = state.acActiveIndex === idx;
+    return `
+      <div class="field-ac-item ${isSel ? 'is-selected' : ''} ${isAct ? 'is-active' : ''}" data-field-val="${escapeHtml(item.value)}" data-ac-idx="${idx}">
+        <span class="field-ac-name">${highlightMatch(item.label, q)}</span>
+        <span class="field-ac-count mono">${item.count}</span>
+      </div>
+    `;
+  }).join('');
+  dd.hidden = false;
+}
+
+export function initFieldAutocomplete() {
+  const container = $('fieldAutocomplete');
+  const input = $('fieldFilterInput');
+  const dd = $('fieldFilterDropdown');
+  const clearBtn = $('fieldFilterClear');
+  if (!container || !input || !dd) return;
+
+  input.addEventListener('focus', () => {
+    renderFieldDropdown(state.selectedField === 'all' ? input.value : '');
+  });
+
+  input.addEventListener('input', () => {
+    const val = input.value;
+    if (clearBtn) clearBtn.hidden = !val.trim();
+    if (!val.trim() && state.selectedField !== 'all') {
+      state.selectedField = 'all';
+      state.page = 1;
+      renderTable();
+    }
+    state.acActiveIndex = -1;
+    renderFieldDropdown(val);
+  });
+
+  input.addEventListener('keydown', e => {
+    const nodes = [...dd.querySelectorAll('.field-ac-item')];
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (dd.hidden) renderFieldDropdown(input.value);
+      const list = [...dd.querySelectorAll('.field-ac-item')];
+      if (!list.length) return;
+      state.acActiveIndex = (state.acActiveIndex + 1) % list.length;
+      list.forEach((n, i) => n.classList.toggle('is-active', i === state.acActiveIndex));
+      list[state.acActiveIndex]?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!nodes.length) return;
+      state.acActiveIndex = (state.acActiveIndex - 1 + nodes.length) % nodes.length;
+      nodes.forEach((n, i) => n.classList.toggle('is-active', i === state.acActiveIndex));
+      nodes[state.acActiveIndex]?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      if (!dd.hidden && nodes.length) {
+        e.preventDefault();
+        const target = nodes[state.acActiveIndex >= 0 ? state.acActiveIndex : 0];
+        if (target) selectFieldFilter(target.dataset.fieldVal);
+      }
+    } else if (e.key === 'Escape') {
+      closeFieldDropdown();
+      syncFieldFilterInput();
+      input.blur();
+    }
+  });
+
+  dd.addEventListener('mousedown', e => {
+    const item = e.target.closest('.field-ac-item');
+    if (!item) return;
+    e.preventDefault();
+    selectFieldFilter(item.dataset.fieldVal);
+  });
+
+  if (clearBtn) {
+    clearBtn.addEventListener('click', () => {
+      selectFieldFilter('all');
+      input.focus();
+    });
+  }
+
+  document.addEventListener('click', e => {
+    if (!container.contains(e.target)) {
+      closeFieldDropdown();
+      syncFieldFilterInput();
+    }
+  });
 }
 
 function renderStatus() {
@@ -333,7 +494,7 @@ function renderStatus() {
     $('modelStatusDesc').textContent = 'Запустите start_demo.bat.';
   }
 
-  $('modeBadge').textContent = state.hasRegression ? 'ML_NKT: риск + скорость' : 'Модель ML_NKT';
+  if ($('modeBadge')) $('modeBadge').textContent = state.hasRegression ? 'ML_NKT: риск + скорость' : 'Модель ML_NKT';
   $('tableNotice').textContent = state.elapsedMs
     ? `Расчёт модели выполнен за ${state.elapsedMs} мс. Кликните по строке для карточки скважины.`
     : 'Кликните по строке для открытия карточки скважины и рекомендаций.';
@@ -487,7 +648,7 @@ function renderAllCharts() {
 function getFilteredSortedRows() {
   const q = $('searchInput').value.trim().toLowerCase();
   const zone = $('zoneFilter').value;
-  const field = $('fieldFilter').value;
+  const field = state.selectedField || 'all';
 
   const filtered = state.rows.filter(row => {
     const m = getRowMetrics(row);

@@ -13,6 +13,8 @@ import {
 import {
   checkServerHealth,
   exportFilteredCSV,
+  initFieldAutocomplete,
+  selectFieldFilter,
   loadLatestRun,
   loadRunsHistory,
   openWellModal,
@@ -38,7 +40,7 @@ function switchView(viewId) {
   document.querySelectorAll('.view').forEach(v => {
     v.classList.toggle('active', v.id === `view-${viewId}`);
   });
-  $('pageTitle').textContent = PAGE_TITLES[viewId] || 'КоррАналитика';
+  $('pageTitle').textContent = PAGE_TITLES[viewId] || 'Прогноз коррозии НКТ';
 
   if (viewId === 'analytics') loadRunsHistory();
   if (viewId === 'users') loadUsersTable();
@@ -65,16 +67,21 @@ function showLoginScreen() {
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   localStorage.setItem('theme', theme);
-  $('themeToggle').textContent = theme === 'dark' ? '☀ Светлая' : '☾ Тёмная';
+  const label = theme === 'dark' ? '☀ Светлая' : '☾ Тёмная';
+  if ($('themeToggle')) $('themeToggle').textContent = label;
+  if ($('loginThemeToggle')) $('loginThemeToggle').textContent = label;
+}
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme');
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
 }
 
 /* ---------- Init Events ---------- */
 
 applyTheme(localStorage.getItem('theme') || 'dark');
-$('themeToggle').addEventListener('click', () => {
-  const cur = document.documentElement.getAttribute('data-theme');
-  applyTheme(cur === 'dark' ? 'light' : 'dark');
-});
+$('themeToggle')?.addEventListener('click', toggleTheme);
+$('loginThemeToggle')?.addEventListener('click', toggleTheme);
 
 function applyDevMode(enabled) {
   localStorage.setItem('corr_dev_mode', enabled ? '1' : '0');
@@ -176,14 +183,12 @@ dropZone.addEventListener('drop', async e => {
 $('validationClose').addEventListener('click', () => showValidationBanner(null, ''));
 $('searchInput').addEventListener('input', () => { state.page = 1; renderTable(); });
 $('zoneFilter').addEventListener('change', () => { state.page = 1; renderTable(); });
-$('fieldFilter').addEventListener('change', () => { state.page = 1; renderTable(); });
+initFieldAutocomplete();
 
 $('resetFiltersBtn').addEventListener('click', () => {
   $('searchInput').value = '';
   $('zoneFilter').value = 'all';
-  $('fieldFilter').value = 'all';
-  state.page = 1;
-  renderTable();
+  selectFieldFilter('all');
 });
 
 document.querySelectorAll('.data-table th.sortable').forEach(th => {

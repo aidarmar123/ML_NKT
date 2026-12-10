@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>КоррАналитика — мониторинг коррозии НКТ</title>
+  <title>Прогноз коррозии НКТ — Газпром нефть</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
@@ -12,23 +12,49 @@
 <body>
   <!-- LOGIN SCREEN -->
   <div class="login-screen" id="loginScreen">
+    <div class="login-bg-layer login-bg-dark" aria-hidden="true"></div>
+    <div class="login-bg-layer login-bg-light" aria-hidden="true"></div>
+    <div class="login-bg-vignette" aria-hidden="true"></div>
+
+    <div class="login-topbar">
+      <button class="theme-toggle login-theme-btn" id="loginThemeToggle" title="Переключить тему">☀ Светлая</button>
+    </div>
+
     <div class="login-card">
       <div class="login-brand">
-        <div class="brand-logo">КА</div>
-        <div>
-          <strong>КоррАналитика</strong>
-          <span>Система мониторинга коррозии НКТ</span>
+        <div class="gpn-logo-box">
+          <img
+            src="assets/gpn-logo.svg"
+            alt="Газпром нефть"
+            class="gpn-logo-img"
+            onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='assets/gpn-logo.png';}else{this.style.display='none';this.nextElementSibling.hidden=false;}"
+          />
+          <span class="gpn-logo-fallback" hidden>ГАЗПРОМ НЕФТЬ</span>
         </div>
+        <strong class="login-title">Прогноз коррозии НКТ</strong>
+        <span class="login-subtitle">Система предиктивного анализа и мониторинга состояния скважинного фонда</span>
       </div>
 
       <form id="loginForm" class="login-form">
         <div class="form-group">
           <label for="loginUsername">Логин</label>
-          <input type="text" id="loginUsername" class="input" placeholder="admin / engineer / director" required autocomplete="username" />
+          <div class="input-icon-wrap">
+            <svg class="input-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="8" r="4"/>
+              <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/>
+            </svg>
+            <input type="text" id="loginUsername" class="input" placeholder="admin / engineer / director" required autocomplete="username" />
+          </div>
         </div>
         <div class="form-group">
           <label for="loginPassword">Пароль</label>
-          <input type="password" id="loginPassword" class="input" placeholder="Введите пароль" required autocomplete="current-password" />
+          <div class="input-icon-wrap">
+            <svg class="input-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="4" y="11" width="16" height="9" rx="2"/>
+              <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+            </svg>
+            <input type="password" id="loginPassword" class="input" placeholder="Введите пароль" required autocomplete="current-password" />
+          </div>
         </div>
         <div class="login-error" id="loginError" hidden></div>
         <button type="submit" class="btn btn-primary btn-full" id="loginSubmitBtn">Войти в систему</button>
@@ -42,6 +68,8 @@
           <button type="button" class="btn btn-ghost btn-sm" data-quick-user="director" data-quick-pass="dir123">Руководитель</button>
         </div>
       </div>
+
+      <div class="login-footer-note">ПАО «Газпром нефть» · Дирекция по добыче</div>
     </div>
   </div>
 
@@ -49,10 +77,18 @@
   <div class="app-shell" id="appShell" hidden>
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-logo">КА</div>
+        <div class="sidebar-logo-wrap">
+          <img
+            src="assets/gpn-logo.svg"
+            alt="Газпром нефть"
+            class="gpn-logo-sidebar"
+            onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='assets/gpn-logo.png';}else{this.style.display='none';this.nextElementSibling.hidden=false;}"
+          />
+          <span class="brand-kicker" hidden>ГАЗПРОМ НЕФТЬ</span>
+        </div>
         <div class="brand-text">
-          <strong>КоррАналитика</strong>
-          <span>Мониторинг НКТ</span>
+          <strong>Прогноз коррозии НКТ</strong>
+          <span>Мониторинг скважин</span>
         </div>
       </div>
 
@@ -161,7 +197,7 @@
             <strong class="kpi-value mono" id="kpiMedium">—</strong>
             <span class="kpi-sub" id="kpiMediumSub">Нет данных</span>
           </article>
-          <article class="kpi-card">
+          <article class="kpi-card kpi-accent">
             <span class="kpi-label">Скорость коррозии (ML)</span>
             <strong class="kpi-value mono" id="kpiAvgRate">—</strong>
             <span class="kpi-sub" id="kpiRateSub">ср. прогноз, мм/год</span>
@@ -175,7 +211,6 @@
                 <h2>Краткая сводка по зонам</h2>
                 <span class="card-sub">Распределение фонда по оценке ML_NKT</span>
               </div>
-              <span class="badge badge-model" id="modeBadge">Модель ML_NKT</span>
             </div>
             <div class="donut-layout">
               <div class="donut-chart" id="donutChart">
@@ -215,7 +250,6 @@
                 <h2>Распределение вероятностей отказа</h2>
                 <span class="card-sub">Гистограмма риска (0–100%) с порогами модели</span>
               </div>
-              <span class="badge">SAP / ML</span>
             </div>
             <div class="chart-box" id="probHistogramChart">
               <div class="empty-mini">Загрузите файл для построения распределения вероятностей</div>
@@ -238,9 +272,21 @@
                 <option value="green">Зелёная зона</option>
                 <option value="unknown">Нет данных</option>
               </select>
-              <select class="select" id="fieldFilter">
-                <option value="all">Все месторождения</option>
-              </select>
+
+              <!-- ЖИВОЙ ПОИСК МЕСТОРОЖДЕНИЙ (AUTOCOMPLETE) -->
+              <div class="field-autocomplete" id="fieldAutocomplete">
+                <div class="field-ac-box">
+                  <svg class="field-ac-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="11" cy="11" r="7"/>
+                    <line x1="20" y1="20" x2="16.2" y2="16.2"/>
+                  </svg>
+                  <input type="text" class="input field-ac-input" id="fieldFilterInput" placeholder="Все месторождения..." autocomplete="off" />
+                  <button type="button" class="field-ac-clear" id="fieldFilterClear" title="Очистить месторождение" hidden>×</button>
+                  <span class="field-ac-arrow" aria-hidden="true">▾</span>
+                </div>
+                <div class="field-ac-dropdown" id="fieldFilterDropdown" hidden></div>
+              </div>
+
               <button class="btn btn-ghost btn-sm" id="resetFiltersBtn" title="Сбросить все фильтры">Сбросить</button>
             </div>
           </div>
