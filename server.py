@@ -29,8 +29,8 @@ from src.data import NUMERIC_FEATURES, prepare_feature_frame
 from src.predict import build_prediction_frame
 
 try:
-    from scripts.prepare_regression import DO, FIELD, REG_CATS, REG_NUMERIC
-    from src.regression.data import INPUT_COLUMNS_FULL, prepare_regression_frame
+    from scripts.prepare_regression import REG_CATS, REG_NUMERIC
+    from src.regression.data import HIERARCHY_COLS, INPUT_COLUMNS_FULL, prepare_regression_frame
     from src.regression.predict import build_reg_prediction_frame
 
     REGRESSION_AVAILABLE = True
@@ -297,7 +297,7 @@ def preprocess_raw_dataframe(
                     + "; ".join(reg_errors)
                 )
             else:
-                for col in (DO, FIELD, *REG_CATS):
+                for col in (*HIERARCHY_COLS, *REG_CATS):
                     reg_df[col] = (
                         reg_df[col]
                         .where(reg_df[col].notna(), np.nan)
