@@ -7,3 +7,5 @@ catboost>=1.2
 interpret-core>=0.6
 matplotlib>=3.8
 shap>=0.46
+xgboost>=2.1
+tabpfn>=2.0

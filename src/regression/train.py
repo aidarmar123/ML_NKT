@@ -106,11 +106,15 @@ def _evaluate_reg_candidate(
     cv_seeds: tuple[int, ...],
     n_splits: int,
     random_seed: int,
+    outlier_cap: float = 25.0,
 ) -> dict[str, Any]:
     def factory():
         return build_reg_model_from_spec(family, params, feature_set=feature_set, random_seed=random_seed)
 
-    cv = run_repeated_group_cv_reg(factory, X_train, y_train, groups_train, cv_seeds=cv_seeds, n_splits=n_splits)
+    cv = run_repeated_group_cv_reg(
+        factory, X_train, y_train, groups_train,
+        cv_seeds=cv_seeds, n_splits=n_splits, outlier_cap=outlier_cap,
+    )
     lofo = run_lofo_audit_reg(factory, X_train, y_train, groups_train)
     return {
         "track": track,
@@ -121,6 +125,7 @@ def _evaluate_reg_candidate(
         "cv_r2_std": cv["r2_std"],
         "cv_r2_log_mean": cv["r2_log_mean"],
         "cv_r2_log_std": cv["r2_log_std"],
+        "cv_r2_trimmed_mean": cv["r2_trimmed_mean"],
         "cv_mae_mean": cv["mae_mean"],
         "cv_mae_std": cv["mae_std"],
         "cv_medae_mean": cv["medae_mean"],
@@ -145,6 +150,7 @@ def _cv_row(rec: dict[str, Any], stage: str) -> dict[str, Any]:
         "cv_r2_std": rec["cv_r2_std"],
         "cv_r2_log_mean": rec["cv_r2_log_mean"],
         "cv_r2_log_std": rec["cv_r2_log_std"],
+        "cv_r2_trimmed_mean": rec.get("cv_r2_trimmed_mean"),
         "cv_mae_mean": rec["cv_mae_mean"],
         "cv_mae_std": rec["cv_mae_std"],
         "cv_medae_mean": rec["cv_medae_mean"],
@@ -159,13 +165,26 @@ def _cv_row(rec: dict[str, Any], stage: str) -> dict[str, Any]:
     }
 
 
+def _r2_composite_score(
+    r2_raw: float | None,
+    r2_log: float | None,
+    r2_trim: float | None,
+    mae: float | None,
+) -> float:
+    """R2-primary composite score balancing raw R2, log R2, trimmed R2 (y<=25), and MAE."""
+    r2 = float(r2_raw) if r2_raw is not None else -999.0
+    r2l = float(r2_log) if r2_log is not None else -999.0
+    r2t = float(r2_trim) if r2_trim is not None else r2
+    m = float(mae) if mae is not None else 999.0
+    return float(1.0 * r2 + 0.45 * r2l + 0.35 * r2t - 0.03 * m)
+
+
 def _rank_key_reg(rec: dict[str, Any]) -> tuple[float, float, float]:
-    """Rank candidates jointly by R2_log + R2_raw and low MAE."""
-    r2_log = rec["cv_r2_log_mean"] if rec["cv_r2_log_mean"] is not None else -999.0
-    r2_raw = rec["cv_r2_mean"] if rec["cv_r2_mean"] is not None else -999.0
-    # Composite: maximize R2_log + 0.5*R2_raw - 0.1*MAE (breaks ties cleanly toward lower MAE)
-    score = float(r2_log + 0.5 * r2_raw - 0.10 * rec["cv_mae_mean"])
-    return (-score, rec["cv_mae_mean"], rec["lofo"]["overall"]["mae"])
+    """Rank candidates primarily by raw R2 + stability (R2_log, R2<=25, MAE)."""
+    score = _r2_composite_score(
+        rec["cv_r2_mean"], rec["cv_r2_log_mean"], rec.get("cv_r2_trimmed_mean"), rec["cv_mae_mean"]
+    )
+    return (-score, -float(rec["cv_r2_mean"] or -999.0), rec["lofo"]["overall"]["mae"])
 
 
 def _run_level1_regression(
@@ -178,6 +197,7 @@ def _run_level1_regression(
     cv_seeds = tuple(config["cv_seeds"])
     n_splits = int(config["cv_splits"])
     seed = int(config["random_seed"])
+    outlier_cap = float(config.get("outlier_cap_mm_yr", 25.0))
     cv_rows: list[dict[str, Any]] = []
 
     print("[Level 1] Evaluating regression baselines (Dummy mean/median, FieldMedian)...", flush=True)
@@ -187,36 +207,51 @@ def _run_level1_regression(
         ("dummy_median", "Baseline", "dummy_median"),
         ("field_median", "Track B", "field_median"),
     ):
-        rec = _evaluate_reg_candidate(trk, fam, "none", {}, X_train, y_train, groups_train, cv_seeds, n_splits, seed)
+        rec = _evaluate_reg_candidate(
+            trk, fam, "none", {}, X_train, y_train, groups_train, cv_seeds, n_splits, seed, outlier_cap
+        )
         baselines[b_key] = rec
         cv_rows.append(_cv_row(rec, "baseline"))
 
-    # --- Track A: env-only models (no DO, no FIELD) ---
+    # --- Track A: env-only models (strictly no DO, FIELD, PLAST) ---
     track_a_tasks: list[tuple[str, str, dict[str, Any]]] = []
-    for a in config["ridge_alphas"]:
-        track_a_tasks.append(("ridge_raw", "R0_core8", {"alpha": a}))
-        track_a_tasks.append(("ridge_log", "R0_core8", {"alpha": a}))
-        track_a_tasks.append(("ridge_log", "R1_ext", {"alpha": a}))
-    for a, eps in product(config["huber_grid"]["alpha"], config["huber_grid"]["epsilon"]):
-        track_a_tasks.append(("huber_log", "R0_core8", {"alpha": a, "epsilon": eps}))
-        track_a_tasks.append(("huber_log", "R1_ext", {"alpha": a, "epsilon": eps}))
-    for a in config["quantile_alphas"]:
-        track_a_tasks.append(("quantile_l1_log", "R0_core8", {"alpha": a}))
-    cb_grid = config["catboost_grid"]
-    for d, it, lr, l2 in product(
-        cb_grid["depth"], cb_grid["iterations"], cb_grid["learning_rate"], cb_grid["l2_leaf_reg"]
+    for fs in config.get("track_a_feature_sets", ["R0_core8", "R1_ext", "R_compact"]):
+        for a in config["ridge_alphas"]:
+            for tt in config.get("ridge_transforms", ["raw", "sqrt", "log"]):
+                cap = 25.0 if fs == "R_compact" else None
+                duan = tt == "log"
+                track_a_tasks.append(
+                    ("ridge", fs, {"alpha": a, "target_transform": tt, "train_cap": cap, "use_duan_smearing": duan})
+                )
+        for a, eps in product(config["huber_grid"]["alpha"], config["huber_grid"]["epsilon"]):
+            track_a_tasks.append(
+                ("huber_log", fs, {"alpha": a, "epsilon": eps, "target_transform": "sqrt", "train_cap": 25.0})
+            )
+
+    # Compact physics tree/kernel/ensemble models (Dong 2024, Fang 2023, Xu/Li 2025-26, Egbuzie 2026)
+    for c_val, eps in product(config["svr_grid"]["C"], config["svr_grid"]["epsilon"]):
+        track_a_tasks.append(("svr", "R_compact", {"C": c_val, "epsilon": eps, "target_transform": "sqrt", "train_cap": 25.0}))
+    rf_g = config["rf_grid"]
+    for md, msl, tt in product(rf_g["max_depth"], rf_g["min_samples_leaf"], rf_g["target_transform"]):
+        track_a_tasks.append(("rf", "R_compact", {"max_depth": md, "min_samples_leaf": msl, "target_transform": tt, "train_cap": 25.0}))
+    et_g = config["et_grid"]
+    for md, msl, tt in product(et_g["max_depth"], et_g["min_samples_leaf"], et_g["target_transform"]):
+        track_a_tasks.append(("et", "R_compact", {"max_depth": md, "min_samples_leaf": msl, "target_transform": tt, "train_cap": 25.0}))
+    cb_g = config["catboost_rmse_grid"]
+    for d, it, lr, l2, tt in product(
+        cb_g["depth"], cb_g["iterations"], cb_g["learning_rate"], cb_g["l2_leaf_reg"], cb_g["target_transform"]
     ):
         track_a_tasks.append(
-            ("catboost_log", "R0_core8", {"depth": d, "iterations": it, "learning_rate": lr, "l2_leaf_reg": l2})
+            ("catboost_rmse", "R_compact", {"depth": d, "iterations": it, "learning_rate": lr, "l2_leaf_reg": l2, "target_transform": tt, "train_cap": 25.0})
         )
-        track_a_tasks.append(
-            ("catboost_log", "R1_ext", {"depth": d, "iterations": it, "learning_rate": lr, "l2_leaf_reg": l2})
-        )
+    # Track A heterogeneous ensembles (ET + RF + CatBoost_RMSE [+ optional Ridge])
+    for inc_r in (False, True):
+        track_a_tasks.append(("track_a_ens", "R_compact", {"train_cap": 25.0, "include_ridge": inc_r}))
 
     print(f"[Level 1] Running Track A (env-only) 5x5 CV + LOFO ({len(track_a_tasks)} configs)...", flush=True)
     track_a_all = Parallel(n_jobs=n_jobs)(
         delayed(_evaluate_reg_candidate)(
-            "Track A", fam, fs, p, X_train, y_train, groups_train, cv_seeds, n_splits, seed
+            "Track A", fam, fs, p, X_train, y_train, groups_train, cv_seeds, n_splits, seed, outlier_cap
         )
         for fam, fs, p in track_a_tasks
     )
@@ -227,25 +262,52 @@ def _run_level1_regression(
         if key not in best_by_fam_a or _rank_key_reg(rec) < _rank_key_reg(best_by_fam_a[key]):
             best_by_fam_a[key] = rec
 
-    # Pick up to 2 Track A finalists: best linear/robust and best CatBoost (only if distinct)
-    linear_a = [v for k, v in best_by_fam_a.items() if not k.startswith("catboost_")]
-    linear_a.sort(key=_rank_key_reg)
-    cb_a = [v for k, v in best_by_fam_a.items() if k.startswith("catboost_")]
-    cb_a.sort(key=_rank_key_reg)
-    track_a_finalists: dict[str, dict[str, Any]] = {"track_a_linear": linear_a[0]}
-    if cb_a:
-        track_a_finalists["track_a_catboost"] = cb_a[0]
+    # Pick up to 2 Track A finalists: best tree/ensemble and best linear
+    ens_a = [v for k, v in best_by_fam_a.items() if k.startswith(("track_a_ens_", "et_", "rf_", "catboost_"))]
+    ens_a.sort(key=_rank_key_reg)
+    lin_a = [v for k, v in best_by_fam_a.items() if k.startswith(("ridge_", "huber_", "svr_"))]
+    lin_a.sort(key=_rank_key_reg)
+    track_a_finalists: dict[str, dict[str, Any]] = {}
+    if ens_a:
+        track_a_finalists["track_a_tree_ens"] = ens_a[0]
+    if lin_a:
+        track_a_finalists["track_a_linear"] = lin_a[0]
 
-    # --- Track B: Hierarchical Empirical Bayes (Field -> DO -> Global) + within-field residual ablation ---
+    # --- Track B: Hierarchical Empirical Bayes (Plast -> Field -> DO -> Global) + within-field Ridge residual ---
     eb_grid = config["hier_eb_grid"]
-    eb_tasks = [
-        {"m_field": mf, "m_do": md, "stat": st}
-        for mf, md, st in product(eb_grid["m_field"], eb_grid["m_do"], eb_grid["stat"])
-    ]
+    eb_tasks: list[dict[str, Any]] = []
+    for mf, md, mp, st, tt, cap in product(
+        eb_grid["m_field"], eb_grid["m_do"], eb_grid["m_plast"], eb_grid["stat"],
+        eb_grid["target_transform"], eb_grid["train_cap"],
+    ):
+        eb_tasks.append(
+            {
+                "m_field": mf,
+                "m_do": md,
+                "m_plast": mp,
+                "stat": st,
+                "target_transform": tt,
+                "train_cap": cap,
+                "use_duan_smearing": False,
+            }
+        )
+        if tt == "log":
+            eb_tasks.append(
+                {
+                    "m_field": mf,
+                    "m_do": md,
+                    "m_plast": mp,
+                    "stat": st,
+                    "target_transform": "log",
+                    "train_cap": cap,
+                    "use_duan_smearing": True,
+                }
+            )
+
     print(f"[Level 1] Running Track B HierarchicalEB 5x5 CV + LOFO ({len(eb_tasks)} configs)...", flush=True)
     eb_all = Parallel(n_jobs=n_jobs)(
         delayed(_evaluate_reg_candidate)(
-            "Track B", "hier_eb", "hierarchy_only", p, X_train, y_train, groups_train, cv_seeds, n_splits, seed
+            "Track B", "hier_eb", "hierarchy_only", p, X_train, y_train, groups_train, cv_seeds, n_splits, seed, outlier_cap
         )
         for p in eb_tasks
     )
@@ -253,61 +315,61 @@ def _run_level1_regression(
         cv_rows.append(_cv_row(rec, "track_b_eb_grid"))
     eb_all.sort(key=_rank_key_reg)
     best_eb = eb_all[0]
-    best_eb_by_mae = min(eb_all, key=lambda r: (r["cv_mae_mean"], -r["cv_r2_log_mean"]))
+    best_eb_raw = max(eb_all, key=lambda r: (float(r["cv_r2_mean"] or -999.0), float(r["cv_r2_log_mean"] or -999.0)))
 
-    # Single-feature residual ablation on top of best_eb (and also best_eb_by_mae if different stat)
+    base_eb_list = [best_eb]
+    if best_eb_raw["params"] != best_eb["params"]:
+        base_eb_list.append(best_eb_raw)
+
     resid_candidates = list(config["hier_resid_candidates"])
     resid_alphas = list(config["hier_resid_alphas"])
-    base_eb_list = [best_eb]
-    if best_eb_by_mae["params"] != best_eb["params"]:
-        base_eb_list.append(best_eb_by_mae)
-
     resid_tasks = [
         (base_rec["params"], feat, alpha)
         for base_rec in base_eb_list
         for feat in resid_candidates
         for alpha in resid_alphas
     ]
-    print(f"[Level 1] Running Track B residual ablation ({len(resid_tasks)} configs)...", flush=True)
+    print(f"[Level 1] Running Track B within-field Ridge residual ablation ({len(resid_tasks)} configs)...", flush=True)
     resid_all = Parallel(n_jobs=n_jobs)(
         delayed(_evaluate_reg_candidate)(
             "Track B",
             "hier_resid",
             f"hier+{feat}",
-            {**bp, "residual_features": [feat], "residual_alpha": alpha},
+            {**bp, "residual_features": [feat], "residual_model": "ridge", "residual_alpha": alpha},
             X_train,
             y_train,
             groups_train,
             cv_seeds,
             n_splits,
             seed,
+            outlier_cap,
         )
         for bp, feat, alpha in resid_tasks
     )
     for rec in resid_all:
         cv_rows.append(_cv_row(rec, "track_b_resid_ablation"))
 
-    # Build clean ablation table on best_eb base (best alpha per feature)
+    # Ablation table on best_eb base (strictly train CV)
     ablation_rows: list[dict[str, Any]] = []
     kept_feats: list[str] = []
-    base_mae = best_eb["cv_mae_mean"]
-    base_r2l = best_eb["cv_r2_log_mean"]
-    base_lofo = best_eb["lofo"]["overall"]["mae"]
+    base_r2 = float(best_eb["cv_r2_mean"] or -999.0)
+    base_r2l = float(best_eb["cv_r2_log_mean"] or -999.0)
+    base_mae = float(best_eb["cv_mae_mean"])
+    base_lofo = float(best_eb["lofo"]["overall"]["mae"])
 
     for feat in resid_candidates:
         matches = [
             r for r in resid_all
             if r["params"]["residual_features"] == [feat]
-            and r["params"]["stat"] == best_eb["params"]["stat"]
-            and r["params"]["m_field"] == best_eb["params"]["m_field"]
-            and r["params"]["m_do"] == best_eb["params"]["m_do"]
+            and all(r["params"][k] == best_eb["params"][k] for k in ("m_field", "m_do", "m_plast", "target_transform", "train_cap", "use_duan_smearing"))
         ]
         matches.sort(key=_rank_key_reg)
         best_f = matches[0]
-        d_mae = best_f["cv_mae_mean"] - base_mae
-        d_r2l = best_f["cv_r2_log_mean"] - base_r2l
-        d_lofo = best_f["lofo"]["overall"]["mae"] - base_lofo
-        keep = bool(d_mae <= -0.03 and d_r2l >= -1e-4 and d_lofo <= 1e-4)
+        d_r2 = float(best_f["cv_r2_mean"] - base_r2)
+        d_r2l = float(best_f["cv_r2_log_mean"] - base_r2l)
+        d_mae = float(best_f["cv_mae_mean"] - base_mae)
+        d_lofo = float(best_f["lofo"]["overall"]["mae"] - base_lofo)
+        keep = bool(d_r2 > 0.002 and d_mae <= 0.0 and d_lofo <= 1e-4)
         if keep:
             kept_feats.append(feat)
         ablation_rows.append(
@@ -315,32 +377,50 @@ def _run_level1_regression(
                 "feature": feat,
                 "best_alpha": best_f["params"]["residual_alpha"],
                 "cv_r2": best_f["cv_r2_mean"],
+                "delta_r2": d_r2,
                 "cv_r2_log": best_f["cv_r2_log_mean"],
-                "delta_r2_log": float(d_r2l),
+                "delta_r2_log": d_r2l,
                 "cv_mae": best_f["cv_mae_mean"],
-                "delta_mae": float(d_mae),
+                "delta_mae": d_mae,
                 "lofo_mae": best_f["lofo"]["overall"]["mae"],
                 "kept": keep,
             }
         )
 
-    # Also test multi-feature residual if >1 feature passed ablation
-    if len(kept_feats) > 1:
-        multi_res = [
-            _evaluate_reg_candidate(
+    # Test top-k multi-feature combinations of kept features (ranked by delta_r2) on both base_eb_list entries
+    kept_ranked = [r["feature"] for r in sorted([r for r in ablation_rows if r["kept"]], key=lambda r: -r["delta_r2"])]
+    multi_sets: list[list[str]] = []
+    if len(kept_ranked) >= 2:
+        multi_sets.append(kept_ranked[:2])
+    if len(kept_ranked) >= 3:
+        multi_sets.append(kept_ranked[:3])
+    if len(kept_ranked) >= 4:
+        multi_sets.append(kept_ranked[:4])
+
+    if multi_sets:
+        multi_tasks = [
+            (bp["params"], feats, alpha)
+            for bp in base_eb_list
+            for feats in multi_sets
+            for alpha in resid_alphas
+        ]
+        print(f"[Level 1] Running Track B multi-feature residual checks ({len(multi_tasks)} configs)...", flush=True)
+        multi_res = Parallel(n_jobs=n_jobs)(
+            delayed(_evaluate_reg_candidate)(
                 "Track B",
                 "hier_resid",
-                "hier+" + "+".join(kept_feats),
-                {**best_eb["params"], "residual_features": kept_feats, "residual_alpha": alpha},
+                "hier+" + "+".join(feats),
+                {**bp, "residual_features": feats, "residual_model": "ridge", "residual_alpha": alpha},
                 X_train,
                 y_train,
                 groups_train,
                 cv_seeds,
                 n_splits,
                 seed,
+                outlier_cap,
             )
-            for alpha in resid_alphas
-        ]
+            for bp, feats, alpha in multi_tasks
+        )
         for rec in multi_res:
             cv_rows.append(_cv_row(rec, "track_b_resid_multi"))
         resid_all.extend(multi_res)
@@ -348,9 +428,44 @@ def _run_level1_regression(
     resid_all.sort(key=_rank_key_reg)
     best_resid = resid_all[0]
 
+    # Hybrid: blend best Track B (hier_resid) with Track A env-only ensemble
+    hybrid_weights = list(config.get("hybrid_weights", [0.75, 0.65]))
+    hybrid_tasks = [
+        {
+            "eb_params": best_resid["params"],
+            "env_feature_set": "R_compact",
+            "env_train_cap": 25.0,
+            "env_include_ridge": False,
+            "w_eb": float(w),
+        }
+        for w in hybrid_weights
+    ]
+    print(f"[Level 1] Running Track B Hybrid (HierEB+Resid + TrackA EnvEns, {len(hybrid_tasks)} configs)...", flush=True)
+    hybrid_all = Parallel(n_jobs=n_jobs)(
+        delayed(_evaluate_reg_candidate)(
+            "Track B",
+            "hybrid_eb_env",
+            f"hybrid({p['w_eb']:.2f}*EB+{1.0-p['w_eb']:.2f}*Env)",
+            p,
+            X_train,
+            y_train,
+            groups_train,
+            cv_seeds,
+            n_splits,
+            seed,
+            outlier_cap,
+        )
+        for p in hybrid_tasks
+    )
+    for rec in hybrid_all:
+        cv_rows.append(_cv_row(rec, "track_b_hybrid"))
+    hybrid_all.sort(key=_rank_key_reg)
+    best_hybrid = hybrid_all[0]
+
     track_b_finalists: dict[str, dict[str, Any]] = {
         "track_b_hier_eb": best_eb,
         "track_b_hier_resid": best_resid,
+        "track_b_hybrid": best_hybrid,
     }
 
     return {
@@ -426,9 +541,9 @@ def _plot_pred_vs_actual(
 def _plot_field_shrinkage(eb_model: HierarchicalEBRegressor, out_path: Path) -> None:
     fields = sorted(eb_model.field_z_.keys(), key=lambda f: eb_model.field_n_[f], reverse=True)
     raw_meds = [eb_model.field_raw_median_[f] for f in fields]
-    eb_vals = [float(np.exp(eb_model.field_z_[f])) for f in fields]
+    eb_vals = [eb_model.field_eb_mm_yr(f) for f in fields]
     counts = [eb_model.field_n_[f] for f in fields]
-    g_val = float(np.exp(eb_model.z_global_))
+    g_val = eb_model.global_eb_mm_yr()
 
     fig, ax = plt.subplots(figsize=(10, 5.5))
     y_pos = np.arange(len(fields))
@@ -488,7 +603,8 @@ def _render_reg_report(metrics: dict[str, Any], out_path: Path) -> None:
     lines: list[str] = []
     w = lines.append
 
-    w("# Отчёт по ML-регрессии скорости коррозии НКТ (мм/год)\n")
+    ver = metrics["config"].get("version", "v1")
+    w(f"# Отчёт по ML-регрессии скорости коррозии НКТ (мм/год, {ver})\n")
     w(f"- **Seed:** `{metrics['config']['random_seed']}` | **Python:** `{metrics['environment']['python_version']}`")
     w(
         f"- **Выбранная финальная модель (Трек B, знакомый фонд):** `{metrics['winner']['label']}` "
@@ -515,14 +631,14 @@ def _render_reg_report(metrics: dict[str, Any], out_path: Path) -> None:
     w("")
 
     # 1.1 Residual ablation table
-    w("### 1.1. Абляция внутриплощадочных остаточных признаков (Трек B)\n")
-    w("| Признак | Лучш. `alpha` | CV R² | CV R²_log | Δ R²_log vs HierEB | CV MAE | Δ MAE vs HierEB | LOFO MAE | Включён |")
-    w("|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    w("### 1.1. Абляция внутриплощадочных остаточных признаков (Трек B, Ridge)\n")
+    w("| Признак | Лучш. `alpha` | CV R² | Δ R² vs HierEB | CV R²_log | Δ R²_log | CV MAE | Δ MAE | LOFO MAE | Включён |")
+    w("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for r in metrics["level1"]["resid_ablation"]:
         w(
-            f"| `{r['feature']}` | {r['best_alpha']} | {_fmt_signed(r['cv_r2'])} | {_fmt_signed(r['cv_r2_log'])} | "
-            f"{_fmt_signed(r['delta_r2_log'])} | {_fmt(r['cv_mae'], 3)} | {_fmt_signed(r['delta_mae'])} | "
-            f"{_fmt(r['lofo_mae'], 3)} | {'да' if r['kept'] else 'нет'} |"
+            f"| `{r['feature']}` | {r['best_alpha']} | {_fmt_signed(r['cv_r2'])} | {_fmt_signed(r.get('delta_r2'))} | "
+            f"{_fmt_signed(r['cv_r2_log'])} | {_fmt_signed(r['delta_r2_log'])} | {_fmt(r['cv_mae'], 3)} | "
+            f"{_fmt_signed(r['delta_mae'])} | {_fmt(r['lofo_mae'], 3)} | {'да' if r['kept'] else 'нет'} |"
         )
     w("")
 
@@ -710,12 +826,18 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
         )
         y_p, p10, p90, regimes, explanations = iv_est.predict_with_details(X_val)
         m_val = compute_reg_metrics(y_val, y_p, p10, p90)
+        oa_fin = compute_outlier_audit(y_val, y_p, cap=outlier_cap)
+        val_r2_trim = oa_fin["trimmed_rows"]["r2"] if oa_fin["trimmed_rows"] else m_val["r2"]
         ci = cluster_bootstrap_ci_reg(
             y_val, y_p, g_val, n_iters=boot_iters, seed=boot_seed,
             dummy_mean_pred=p_dm_val, dummy_med_pred=p_dmed_val, field_med_pred=p_fmed_val,
         )
         label = f"{rec['track']}: {rec['family']} ({rec['feature_set']})"
         fitted_iv[key] = iv_est
+        cv_score = _r2_composite_score(
+            rec["cv_r2_mean"], rec["cv_r2_log_mean"], rec.get("cv_r2_trimmed_mean"), rec["cv_mae_mean"]
+        )
+        val_score = _r2_composite_score(m_val["r2"], m_val["r2_log"], val_r2_trim, m_val["mae"])
         level2_finalists[key] = {
             "key": key,
             "label": label,
@@ -727,6 +849,7 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
             "log_q_hi": iv_est.log_q_hi,
             "cv_r2_mean": rec["cv_r2_mean"],
             "cv_r2_log_mean": rec["cv_r2_log_mean"],
+            "cv_r2_trimmed_mean": rec.get("cv_r2_trimmed_mean"),
             "cv_mae_mean": rec["cv_mae_mean"],
             "cv_mae_std": rec["cv_mae_std"],
             "cv_medae_mean": rec["cv_medae_mean"],
@@ -735,11 +858,8 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
             "ci95": ci,
             "regimes_val": regimes,
             "explanations_val": explanations,
-            # Balanced selection score on CV + Val: R2_log + 0.5*R2_raw - 0.1*MAE
-            "selection_score": float(
-                0.6 * (rec["cv_r2_log_mean"] + 0.5 * rec["cv_r2_mean"] - 0.10 * rec["cv_mae_mean"])
-                + 0.4 * ((m_val["r2_log"] or 0.0) + 0.5 * (m_val["r2"] or 0.0) - 0.10 * m_val["mae"])
-            ),
+            # R2-primary selection score (higher weight on 5x5 CV due to N_val=26 variance)
+            "selection_score": float(0.65 * cv_score + 0.35 * val_score),
         }
 
     # Pick Track B winner (must beat Dummy median on LOFO MAE) and Track A reference
@@ -826,7 +946,9 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
             }
         )
 
-    for b_key in ("track_b_hier_eb", "track_b_hier_resid"):
+    for b_key in ("track_b_hier_eb", "track_b_hier_resid", "track_b_hybrid"):
+        if b_key not in level2_finalists:
+            continue
         fin = level2_finalists[b_key]
         comparison_summary.append(
             {

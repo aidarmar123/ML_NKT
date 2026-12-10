@@ -50,12 +50,14 @@ from src.evaluate import (
     run_logo_audit,
     run_repeated_group_cv,
     run_rounding_audit,
+    select_oof_best_f1_threshold,
     select_operating_points,
 )
 from src.features import F1_FEATURE_NAMES
 from src.models import (
     PlattCalibratedModel,
     SeedBaggedCatBoost,
+    SoftVotingEnsemble,
     build_model_from_spec,
     explain_rows,
     unwrap_pipeline,
@@ -153,6 +155,7 @@ def _evaluate_candidate(
         "cv_brier_std": cv["brier_std"],
         "cv_log_loss_mean": cv["log_loss_mean"],
         "oof_probs": cv["oof_probs_mean"],
+        "oof_stack": cv["oof_stack"],
         "logo": logo,
     }
 
@@ -404,6 +407,136 @@ def _run_level1_selection(
         ):
             finalists_level1["catboost"] = bag_rec
 
+    # 5. Additional v3 families: Random Forest, XGBoost, and TabPFN v2 (F0)
+    extra_families: list[str] = []
+    if config.get("rf_grid"):
+        rf_grid = _grid_dicts(config["rf_grid"])
+        print(f"[Level 1] Running F0 5x5 CV grid for rf ({len(rf_grid)} configs)...", flush=True)
+        rf_res = Parallel(n_jobs=n_jobs)(
+            delayed(_evaluate_candidate)(
+                "rf", "F0", None, p, X_train, y_train, groups_train, meta_train,
+                cv_seeds, n_splits, seed, False,
+            )
+            for p in rf_grid
+        )
+        rf_res.sort(key=lambda r: (-r["cv_ap_mean"], r["cv_brier_mean"]))
+        rf_top = rf_res[0]
+        rf_top["logo"] = run_logo_audit(
+            lambda p=rf_top["params"]: build_model_from_spec("rf", p, None, seed),
+            X_train, y_train, groups_train, meta_train,
+        )
+        best_f0["rf"] = rf_top
+        finalists_level1["rf"] = rf_top
+        extra_families.append("rf")
+        for idx, rec in enumerate(rf_res):
+            cv_rows.append(_cv_row_summary(rec, "f0_best" if idx == 0 else "f0_grid"))
+
+    if config.get("xgboost_grid"):
+        xgb_grid = _grid_dicts(config["xgboost_grid"])
+        print(f"[Level 1] Running F0 5x5 CV grid for xgboost ({len(xgb_grid)} configs)...", flush=True)
+        xgb_res = Parallel(n_jobs=n_jobs)(
+            delayed(_evaluate_candidate)(
+                "xgboost", "F0", None, p, X_train, y_train, groups_train, meta_train,
+                cv_seeds, n_splits, seed, False,
+            )
+            for p in xgb_grid
+        )
+        xgb_res.sort(key=lambda r: (-r["cv_ap_mean"], r["cv_brier_mean"]))
+        xgb_top = xgb_res[0]
+        xgb_top["logo"] = run_logo_audit(
+            lambda p=xgb_top["params"]: build_model_from_spec("xgboost", p, None, seed),
+            X_train, y_train, groups_train, meta_train,
+        )
+        best_f0["xgboost"] = xgb_top
+        finalists_level1["xgboost"] = xgb_top
+        extra_families.append("xgboost")
+        for idx, rec in enumerate(xgb_res):
+            cv_rows.append(_cv_row_summary(rec, "f0_best" if idx == 0 else "f0_grid"))
+
+    if config.get("tabpfn"):
+        tp_cfg = config["tabpfn"]
+        tp_cv_params = {
+            "n_estimators": int(tp_cfg.get("cv_n_estimators", 4)),
+            "device": str(tp_cfg.get("device", "cpu")),
+        }
+        print(f"[Level 1] Running F0 5x5 CV + LOGO for TabPFN v2 ({tp_cv_params})...", flush=True)
+        tp_rec = _evaluate_candidate(
+            "tabpfn", "F0", None, tp_cv_params, X_train, y_train, groups_train, meta_train,
+            cv_seeds, n_splits, seed, compute_logo=True,
+        )
+        # Upgrade n_estimators for final full-train fit if configured (same model family, lower variance).
+        tp_final_params = {**tp_cv_params, "n_estimators": int(tp_cfg.get("final_n_estimators", tp_cv_params["n_estimators"]))}
+        tp_rec_final = {**tp_rec, "params": tp_final_params}
+        best_f0["tabpfn"] = tp_rec_final
+        finalists_level1["tabpfn"] = tp_rec_final
+        extra_families.append("tabpfn")
+        cv_rows.append(_cv_row_summary(tp_rec, "f0_best"))
+
+    # 6. Soft Voting ensembles evaluated strictly on Level 1 per-repeat OOF stacks + LOGO
+    ensemble_finalists: dict[str, dict[str, Any]] = {}
+    for ens_spec in config.get("ensemble_candidates", []):
+        weights: dict[str, float] = {k: float(v) for k, v in ens_spec["weights"].items()}
+        if not all(m in finalists_level1 for m in weights):
+            continue
+        w_sum = sum(weights.values())
+        norm_w = {k: v / w_sum for k, v in weights.items()}
+        # Combine exact per-repeat OOF stacks (strictly aligned folds!)
+        oof_stack = sum(norm_w[m] * finalists_level1[m]["oof_stack"] for m in norm_w)
+        rep_metrics = [compute_prob_metrics(y_train, oof_stack[r]) for r in range(oof_stack.shape[0])]
+        # Exact LOGO probabilities for ensemble members -> compute LOGO directly
+        member_specs = [
+            {
+                "name": m,
+                "family": m,
+                "params": finalists_level1[m]["params"],
+                "f1_features": finalists_level1[m]["f1_features"],
+                "weight": norm_w[m],
+            }
+            for m in norm_w
+        ]
+        # Use CV n_estimators for TabPFN inside LOGO audit for speed
+        logo_member_specs = [
+            {
+                **ms,
+                "params": (
+                    {**ms["params"], "n_estimators": int(config["tabpfn"].get("cv_n_estimators", 4))}
+                    if ms["family"] == "tabpfn" and config.get("tabpfn")
+                    else ms["params"]
+                ),
+            }
+            for ms in member_specs
+        ]
+        logo_ens = run_logo_audit(
+            lambda ms=logo_member_specs: build_model_from_spec("soft_voting", {"members": ms}, None, seed),
+            X_train, y_train, groups_train, meta_train,
+        )
+        ens_rec = {
+            "key": ens_spec["key"],
+            "label": ens_spec["label"],
+            "family": "soft_voting",
+            "feature_set": "+".join(norm_w.keys()),
+            "f1_features": [],
+            "params": {"members": member_specs},
+            "weights": norm_w,
+            "cv_ap_mean": float(np.mean([m["ap"] for m in rep_metrics])),
+            "cv_ap_std": float(np.std([m["ap"] for m in rep_metrics], ddof=0)),
+            "cv_roc_auc_mean": float(np.mean([m["roc_auc"] for m in rep_metrics])),
+            "cv_roc_auc_std": float(np.std([m["roc_auc"] for m in rep_metrics], ddof=0)),
+            "cv_brier_mean": float(np.mean([m["brier"] for m in rep_metrics])),
+            "cv_brier_std": float(np.std([m["brier"] for m in rep_metrics], ddof=0)),
+            "cv_log_loss_mean": float(np.mean([m["log_loss"] for m in rep_metrics])),
+            "oof_probs": oof_stack.mean(axis=0),
+            "oof_stack": oof_stack,
+            "logo": logo_ens,
+        }
+        ensemble_finalists[ens_spec["key"]] = ens_rec
+        cv_rows.append(_cv_row_summary(ens_rec, "ensemble"))
+        print(
+            f"[Level 1] Ensemble {ens_spec['label']}: CV AP={ens_rec['cv_ap_mean']:.4f}±{ens_rec['cv_ap_std']:.4f}, "
+            f"CV Brier={ens_rec['cv_brier_mean']:.4f}",
+            flush=True,
+        )
+
     return {
         "dummy": dummy_rec,
         "best_f0": best_f0,
@@ -412,6 +545,8 @@ def _run_level1_selection(
         "f1_ablation": f1_ablation_table,
         "variant_comparisons": variant_comparisons,
         "finalists": finalists_level1,
+        "extra_families": extra_families,
+        "ensembles": ensemble_finalists,
         "cv_table": pd.DataFrame(cv_rows),
     }
 
@@ -852,13 +987,15 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
     dummy_val_metrics = compute_prob_metrics(y_val, dummy_val_probs)
     dummy_val_ci = cluster_bootstrap_ci(y_val, dummy_val_probs, groups_val, n_iters=boot_iters, seed=boot_seed)
 
-    # Level 2: Fit 3 frozen finalists on full train.csv, check OOF Platt calibration, evaluate on validation.csv
-    print("[Level 2] Fitting frozen finalists on full train.csv and evaluating on validation.csv...", flush=True)
+    # Level 2: Fit frozen base finalists on full train.csv, check OOF Platt calibration, evaluate on validation.csv
+    print("[Level 2] Fitting frozen base finalists on full train.csv and evaluating on validation.csv...", flush=True)
     fitted_finalists: dict[str, Any] = {}
+    oof_finalists_cal_or_raw: dict[str, np.ndarray] = {}
     val_probs_finalists: dict[str, np.ndarray] = {}
     level2_finalists: dict[str, dict[str, Any]] = {}
 
-    for family in ("logreg", "ebm", "catboost"):
+    base_order = ["logreg", "ebm", "catboost", *level1.get("extra_families", [])]
+    for family in base_order:
         rec = level1["finalists"][family]
         f1_feats = tuple(rec["f1_features"]) or None
         raw_est = build_model_from_spec(family, rec["params"], f1_feats, random_seed=seed).fit(X_train, y_train)
@@ -875,6 +1012,20 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         chosen_p = p_cal if use_cal else p_raw
         chosen_m = m_cal if use_cal else m_raw
 
+        # Compute leak-free OOF probabilities on the exact same probability scale as chosen_est
+        if use_cal and cal_est.calibrator is not None:
+            oof_scaled = np.clip(
+                cal_est.calibrator.predict_proba(
+                    np.log(np.clip(rec["oof_probs"], 1e-6, 1.0 - 1e-6) / (1.0 - np.clip(rec["oof_probs"], 1e-6, 1.0 - 1e-6))).reshape(-1, 1)
+                )[:, 1],
+                0.0,
+                1.0,
+            )
+        else:
+            oof_scaled = np.asarray(rec["oof_probs"], dtype=float)
+        oof_finalists_cal_or_raw[family] = oof_scaled
+        t_oof_f1 = select_oof_best_f1_threshold(y_train, oof_scaled)
+
         ci = cluster_bootstrap_ci(
             y_val, chosen_p, groups_val, n_iters=boot_iters, seed=boot_seed, baseline_probs=dummy_val_probs
         )
@@ -883,6 +1034,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             chosen_p,
             budget_fractions=tuple(config["budget_fractions"]),
             recall_targets=tuple(config["recall_targets"]),
+            oof_f1_threshold=t_oof_f1,
         )
         t_primary = ops[config["primary_threshold_mode"]]["threshold"]
         red_mode = config.get("red_threshold_mode", "top_25")
@@ -922,13 +1074,98 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             "selection_score": float(0.5 * rec["cv_ap_mean"] + 0.5 * chosen_m["ap"]),
         }
 
+    # Evaluate Soft Voting ensembles on validation.csv using already-fitted base finalists (prefit=True)
+    for ens_key, ens_rec in level1.get("ensembles", {}).items():
+        norm_w = ens_rec["weights"]
+        members_prefit = [(m, fitted_finalists[m], norm_w[m]) for m in norm_w]
+        ens_est = SoftVotingEnsemble(members=members_prefit, prefit=True)
+        oof_ens = sum(norm_w[m] * oof_finalists_cal_or_raw[m] for m in norm_w)
+        cal_ens = PlattCalibratedModel.fit_from_oof(ens_est, oof_ens, y_train)
+
+        p_raw = positive_proba(ens_est, X_val)
+        p_cal = positive_proba(cal_ens, X_val)
+        m_raw = compute_prob_metrics(y_val, p_raw)
+        m_cal = compute_prob_metrics(y_val, p_cal)
+        use_cal = bool(m_cal["brier"] < m_raw["brier"] - 1e-4)
+        chosen_est = cal_ens if use_cal else ens_est
+        chosen_p = p_cal if use_cal else p_raw
+        chosen_m = m_cal if use_cal else m_raw
+
+        if use_cal and cal_ens.calibrator is not None:
+            oof_scaled = np.clip(
+                cal_ens.calibrator.predict_proba(
+                    np.log(np.clip(oof_ens, 1e-6, 1.0 - 1e-6) / (1.0 - np.clip(oof_ens, 1e-6, 1.0 - 1e-6))).reshape(-1, 1)
+                )[:, 1],
+                0.0,
+                1.0,
+            )
+        else:
+            oof_scaled = oof_ens
+        t_oof_f1 = select_oof_best_f1_threshold(y_train, oof_scaled)
+
+        ci = cluster_bootstrap_ci(
+            y_val, chosen_p, groups_val, n_iters=boot_iters, seed=boot_seed, baseline_probs=dummy_val_probs
+        )
+        ops = select_operating_points(
+            y_val,
+            chosen_p,
+            budget_fractions=tuple(config["budget_fractions"]),
+            recall_targets=tuple(config["recall_targets"]),
+            oof_f1_threshold=t_oof_f1,
+        )
+        t_primary = ops[config["primary_threshold_mode"]]["threshold"]
+        red_mode = config.get("red_threshold_mode", "top_25")
+        t_red = ops[red_mode]["threshold"]
+        ra = run_rounding_audit(
+            chosen_est, X_val, y_val, t_primary, max_drop=float(config.get("rounding_audit_max_drop", 0.05))
+        )
+        segs = compute_segment_report(y_val, chosen_p, meta_val, t_primary)
+        zones = compute_risk_zone_summary(y_val, chosen_p, t_primary, t_red)
+
+        label = ens_rec["label"]
+        fitted_finalists[ens_key] = chosen_est
+        val_probs_finalists[label] = chosen_p
+        # Persist calibrated flag per member so train+val refit matches exactly
+        serializable_members = [
+            {
+                **ms,
+                "calibrated": level2_finalists[ms["family"]]["calibrated"],
+            }
+            for ms in ens_rec["params"]["members"]
+        ]
+        level2_finalists[ens_key] = {
+            "label": label,
+            "family": "soft_voting",
+            "key": ens_key,
+            "feature_set": ens_rec["feature_set"],
+            "f1_features": [],
+            "params": {"members": serializable_members},
+            "calibrated": use_cal,
+            "cv_ap_mean": ens_rec["cv_ap_mean"],
+            "cv_ap_std": ens_rec["cv_ap_std"],
+            "cv_roc_auc_mean": ens_rec["cv_roc_auc_mean"],
+            "cv_brier_mean": ens_rec["cv_brier_mean"],
+            "logo": ens_rec["logo"],
+            "raw_val": m_raw,
+            "cal_val": m_cal,
+            "chosen_val": chosen_m,
+            "ci95": ci,
+            "operating_points": ops,
+            "primary_threshold": t_primary,
+            "red_threshold": t_red,
+            "rounding_audit": ra,
+            "segments": segs,
+            "risk_zones": zones,
+            "selection_score": float(0.5 * ens_rec["cv_ap_mean"] + 0.5 * chosen_m["ap"]),
+        }
+
     # Winner selection (TZ 6 Level 2.3): pass rounding audit, highest combined CV+Val AP, tie-break lower Brier
-    passing = [v for v in level2_finalists.values() if v["rounding_audit"]["passed"]]
-    pool_candidates = passing if passing else list(level2_finalists.values())
-    pool_candidates.sort(key=lambda r: (-r["selection_score"], r["chosen_val"]["brier"]))
-    winner_info = pool_candidates[0]
+    passing = [(k, v) for k, v in level2_finalists.items() if v["rounding_audit"]["passed"]]
+    pool_candidates = passing if passing else list(level2_finalists.items())
+    pool_candidates.sort(key=lambda kv: (-kv[1]["selection_score"], kv[1]["chosen_val"]["brier"]))
+    winner_key, winner_info = pool_candidates[0]
     winner_family = winner_info["family"]
-    winner_est = fitted_finalists[winner_family]
+    winner_est = fitted_finalists[winner_key]
     winner_threshold = float(winner_info["primary_threshold"])
     winner_red_threshold = float(winner_info["red_threshold"])
     winner_val_probs = positive_proba(winner_est, X_val)
@@ -966,10 +1203,15 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         n=5,
     )
 
-    # Generate mandatory plots (TZ 7.2 Test 4 & DoD #4)
+    # Generate mandatory plots (plot key families + winner so chart remains legible)
+    plot_series: dict[str, np.ndarray] = {"Dummy (prior)": dummy_val_probs}
+    for k_show in ("logreg", "ebm", "catboost", "rf", "xgboost", "tabpfn", winner_key):
+        if k_show in level2_finalists:
+            lbl = level2_finalists[k_show]["label"]
+            plot_series[lbl] = val_probs_finalists[lbl]
     _plot_calibration_and_pr(
         y_val,
-        {"Dummy (prior)": dummy_val_probs, **val_probs_finalists},
+        plot_series,
         plots_dir / "calibration_pr_val.png",
         "Validation",
     )
@@ -1004,7 +1246,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             is_finalist_set = rec["feature_set"] == fin_info["feature_set"]
             comparison_summary.append(
                 {
-                    "label": f"{fam} ({tag})" + (" ★" if fam == winner_family and is_finalist_set else ""),
+                    "label": f"{fam} ({tag})" + (" ★" if fam == winner_key and is_finalist_set else ""),
                     "family": fam,
                     "feature_set": tag,
                     "cv_ap_mean": rec["cv_ap_mean"],
@@ -1016,6 +1258,38 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
                     "val_ci": fin_info["ci95"] if is_finalist_set else None,
                 }
             )
+    for fam in level1.get("extra_families", []):
+        fin_info = level2_finalists[fam]
+        comparison_summary.append(
+            {
+                "label": fin_info["label"] + (" ★" if fam == winner_key else ""),
+                "family": fam,
+                "feature_set": fin_info["feature_set"],
+                "cv_ap_mean": fin_info["cv_ap_mean"],
+                "cv_ap_std": fin_info["cv_ap_std"],
+                "cv_roc_auc_mean": fin_info["cv_roc_auc_mean"],
+                "cv_brier_mean": fin_info["cv_brier_mean"],
+                "logo": fin_info["logo"],
+                "val": fin_info["chosen_val"],
+                "val_ci": fin_info["ci95"],
+            }
+        )
+    for ens_key in level1.get("ensembles", {}):
+        fin_info = level2_finalists[ens_key]
+        comparison_summary.append(
+            {
+                "label": fin_info["label"] + (" ★" if ens_key == winner_key else ""),
+                "family": "soft_voting",
+                "feature_set": fin_info["feature_set"],
+                "cv_ap_mean": fin_info["cv_ap_mean"],
+                "cv_ap_std": fin_info["cv_ap_std"],
+                "cv_roc_auc_mean": fin_info["cv_roc_auc_mean"],
+                "cv_brier_mean": fin_info["cv_brier_mean"],
+                "logo": fin_info["logo"],
+                "val": fin_info["chosen_val"],
+                "val_ci": fin_info["ci95"],
+            }
+        )
 
     # Save cv_results.csv
     level1["cv_table"].to_csv(output_dir / "cv_results.csv", index=False, encoding="utf-8-sig")
@@ -1146,7 +1420,7 @@ def run_evaluate_test(artifact_path: Path, output_dir: Path) -> dict[str, Any]:
     ref_base = build_model_from_spec(
         spec["family"], spec["params"], f1_feats, random_seed=int(spec["random_seed"])
     ).fit(X_full, y_full)
-    if spec["calibrated"]:
+    if spec["calibrated"] and spec["family"] != "soft_voting":
         cv_full = run_repeated_group_cv(
             lambda: build_model_from_spec(
                 spec["family"], spec["params"], f1_feats, random_seed=int(spec["random_seed"])

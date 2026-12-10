@@ -10,6 +10,7 @@ PARTS = ("train", "validation", "test")
 WELL = "Cкважина"
 DO = "ДО"
 FIELD = "Месторождение"
+PLAST = "Пласт"
 REG_TARGET = "Зафиксированная скорость коррозии, мм/год"
 WALL_COL = "Толщина стенки НКТ, мм"
 NNO_COL = "ННО текущ., сут"
@@ -32,11 +33,14 @@ REG_EXTRA_NUM = (
     "Давление на устье, атм",
     "Давление пластовое, атм",
     "CO2, % мол,",
+    "Глубина скважины, м",
+    "Глубина спуска насоса, м",
+    "Плотность воды, кг/м3",
 )
 REG_CATS = ("Режим работы ЭЦН",)
 REG_FEATURES = (*REG_CORE_8, *REG_EXTRA_NUM, *REG_CATS)
 REG_NUMERIC = (*REG_CORE_8, *REG_EXTRA_NUM)
-REG_COLUMNS = (WELL, DO, FIELD, *REG_FEATURES, REG_TARGET)
+REG_COLUMNS = (WELL, DO, FIELD, PLAST, *REG_FEATURES, REG_TARGET)
 
 
 def _norm_num(value: str) -> str:
@@ -79,7 +83,7 @@ def prepare() -> None:
                     if y <= 0:
                         raise ValueError(f"{part}:{line_no}: целевая скорость <= 0 ({y})")
 
-                    for key in (WELL, DO, FIELD):
+                    for key in (WELL, DO, FIELD, PLAST):
                         row[key] = row[key].strip()
                         if not row[key]:
                             raise ValueError(f"{part}:{line_no}: пустое служебное поле {key!r}")

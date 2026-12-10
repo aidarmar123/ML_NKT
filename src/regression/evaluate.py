@@ -81,9 +81,12 @@ def run_repeated_group_cv_reg(
     groups: pd.Series,
     cv_seeds: tuple[int, ...] = (42, 43, 44, 45, 46),
     n_splits: int = 5,
+    outlier_cap: float = 25.0,
 ) -> dict[str, Any]:
     """5x5 repeated grouped CV by unique WELL using default_rng + array_split (TZ_regression 6.1)."""
     g_arr = groups.astype(str).to_numpy()
+    y_arr = np.asarray(y, dtype=float)
+    trim_mask = y_arr <= outlier_cap
     uniq_wells = np.sort(np.unique(g_arr))
     repeat_metrics: list[dict[str, Any]] = []
     oof_stack = np.zeros((len(cv_seeds), len(X)), dtype=float)
@@ -101,13 +104,15 @@ def run_repeated_group_cv_reg(
             oof[va_mask] = predict_positive(est, X.iloc[va_mask])
         assert np.all(np.isfinite(oof)), "Missing OOF predictions in regression CV!"
         oof_stack[r_idx] = oof
-        repeat_metrics.append(compute_reg_metrics(y, oof))
+        m = compute_reg_metrics(y_arr, oof)
+        m["r2_trimmed"] = float(r2_score(y_arr[trim_mask], oof[trim_mask])) if np.sum(trim_mask) >= 2 else None
+        repeat_metrics.append(m)
 
     summary: dict[str, Any] = {
         "oof_pred_geom_mean": np.exp(np.mean(np.log(oof_stack), axis=0)),
         "repeat_metrics": repeat_metrics,
     }
-    for key in ("r2", "r2_log", "mae", "medae", "rmse", "bias"):
+    for key in ("r2", "r2_log", "r2_trimmed", "mae", "medae", "rmse", "bias"):
         vals = [m[key] for m in repeat_metrics if m[key] is not None]
         summary[f"{key}_mean"] = float(np.mean(vals)) if vals else None
         summary[f"{key}_std"] = float(np.std(vals, ddof=0)) if vals else None

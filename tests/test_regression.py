@@ -13,6 +13,7 @@ from scripts.prepare_regression import (
     FIELD,
     NNO_COL,
     PARTS,
+    PLAST,
     REG_CATS,
     REG_COLUMNS,
     REG_NUMERIC,
@@ -36,7 +37,7 @@ FORBIDDEN_IN_DATASET = {
 
 
 def test_regression_data_contract():
-    """Verify 114/26/21 rows, 20 clean columns, 0 well overlap, NaNs, and formula audit."""
+    """Verify 114/26/21 rows, 24 clean columns, 0 well overlap, NaNs, and formula audit."""
     expected_rows = {"train": 114, "validation": 26, "test": 21}
     expected_wells = {"train": 106, "validation": 23, "test": 18}
     expected_p_res_na = {"train": 6, "validation": 2, "test": 1}
@@ -46,10 +47,10 @@ def test_regression_data_contract():
         reg = pd.read_csv(
             ROOT / f"data/regression/{part}.csv",
             encoding="utf-8-sig",
-            dtype={WELL: str, DO: str, FIELD: str, **{c: str for c in REG_CATS}},
+            dtype={WELL: str, DO: str, FIELD: str, PLAST: str, **{c: str for c in REG_CATS}},
         )
         assert tuple(reg.columns) == REG_COLUMNS
-        assert len(reg.columns) == 20
+        assert len(reg.columns) == 24
         assert not (FORBIDDEN_IN_DATASET & set(reg.columns))
         assert len(reg) == expected_rows[part]
         assert reg[WELL].nunique() == expected_wells[part]
@@ -57,7 +58,7 @@ def test_regression_data_contract():
         y = pd.to_numeric(reg[REG_TARGET], errors="raise")
         assert np.all(np.isfinite(y)) and (y > 0).all()
 
-        for col in (WELL, DO, FIELD, *REG_CATS):
+        for col in (WELL, DO, FIELD, PLAST, *REG_CATS):
             assert reg[col].isna().sum() == 0
             assert (reg[col].str.strip() != "").all()
 
@@ -112,10 +113,15 @@ from src.regression.models import (
     IntervalRegressor,
     make_catboost_reg,
     make_dummy_reg,
+    make_et_reg,
     make_hierarchical_eb,
     make_huber_reg,
+    make_hybrid_reg,
     make_quantile_l1_reg,
+    make_rf_reg,
     make_ridge_reg,
+    make_svr_reg,
+    make_track_a_ensemble,
 )
 from src.regression.predict import predict_reg_csv
 
@@ -134,12 +140,22 @@ def fitted_reg_models(reg_train_val):
         "dummy_mean": make_dummy_reg("mean"),
         "dummy_median": make_dummy_reg("median"),
         "ridge_raw": make_ridge_reg("R0_core8", alpha=10.0, use_log_target=False),
-        "ridge_log": make_ridge_reg("R1_ext", alpha=10.0, use_log_target=True),
+        "ridge_log": make_ridge_reg("R1_ext", alpha=10.0, use_log_target=True, use_duan_smearing=True),
+        "ridge_compact_sqrt": make_ridge_reg("R_compact", alpha=30.0, target_transform="sqrt", train_cap=25.0),
         "huber_log": make_huber_reg("R0_core8", alpha=10.0, epsilon=1.35),
         "quantile_l1": make_quantile_l1_reg("R0_core8", alpha=0.2),
-        "catboost_log": make_catboost_reg("R0_core8", depth=2, iterations=80, learning_rate=0.05, l2_leaf_reg=10.0, include_esp=True, random_seed=42),
-        "hier_eb": make_hierarchical_eb(m_field=1.0, m_do=2.0, stat="mean"),
-        "hier_resid": make_hierarchical_eb(m_field=1.0, m_do=2.0, stat="median", residual_features=(CL,), residual_alpha=5.0),
+        "svr_compact": make_svr_reg("R_compact", C=1.5, epsilon=0.15),
+        "rf_compact": make_rf_reg("R_compact", n_estimators=60, max_depth=5, random_seed=42),
+        "et_compact": make_et_reg("R_compact", n_estimators=60, max_depth=6, random_seed=42),
+        "catboost_rmse": make_catboost_reg("R_compact", depth=2, iterations=80, learning_rate=0.05, l2_leaf_reg=10.0, loss_function="RMSE", target_transform="sqrt", train_cap=25.0, include_esp=True, random_seed=42),
+        "track_a_ens": make_track_a_ensemble("R_compact", train_cap=25.0, include_ridge=True, random_seed=42),
+        "hier_eb": make_hierarchical_eb(m_field=2.0, m_do=1.0, m_plast=2.0, stat="mean", target_transform="sqrt", train_cap=25.0),
+        "hier_resid": make_hierarchical_eb(m_field=2.0, m_do=1.0, m_plast=2.0, stat="mean", target_transform="sqrt", train_cap=25.0, residual_features=(CL,), residual_model="ridge", residual_alpha=20.0),
+        "hybrid": make_hybrid_reg(
+            eb_params=dict(m_field=2.0, m_do=1.0, m_plast=2.0, stat="mean", target_transform="sqrt", train_cap=25.0, residual_features=(CL,), residual_model="ridge", residual_alpha=20.0),
+            w_eb=0.75,
+            random_seed=42,
+        ),
     }
     for est in models.values():
         est.fit(X_tr, y_tr)
@@ -151,9 +167,10 @@ def test_no_formula_or_diameter_leakage(reg_train_val):
     X_tr, y_tr, _, X_va, _, _ = reg_train_val
     assert not (FORBIDDEN_REGRESSION_COLUMNS & set(X_tr.columns))
 
-    fb = RegressionFeatureBuilder(feature_set="R1_ext").fit(X_tr, y_tr)
-    X_a = fb.transform(X_va)
-    assert DO not in X_a.columns and FIELD not in X_a.columns
+    for fs in ("R1_ext", "R_compact"):
+        fb = RegressionFeatureBuilder(feature_set=fs).fit(X_tr, y_tr)
+        X_a = fb.transform(X_va)
+        assert DO not in X_a.columns and FIELD not in X_a.columns and PLAST not in X_a.columns
 
     hier = make_hierarchical_eb(residual_features=(CL,)).fit(X_tr, y_tr)
     for bad_col in (
@@ -186,6 +203,8 @@ def test_unseen_field_and_do_fallback(reg_train_val, fitted_reg_models):
     X_edge.loc[1, FIELD] = "C02_746"
     X_edge.loc[2, DO] = "NEW_DO"
     X_edge.loc[2, FIELD] = "NEW_FIELD"
+    X_edge.loc[2, PLAST] = "NEW_PLAST"
+    X_edge.loc[3, PLAST] = "UNSEEN_PLAST_ON_KNOWN_FIELD"
     X_edge.loc[3, ESP_MODE] = "ПДД"
 
     for name, est in fitted_reg_models.items():
@@ -193,11 +212,12 @@ def test_unseen_field_and_do_fallback(reg_train_val, fitted_reg_models):
         assert p.shape == (4,), f"{name}: wrong shape"
         assert np.all(np.isfinite(p)) and np.all(p > 0.0), f"{name}: invalid predictions"
 
-    for name in ("hier_eb", "hier_resid"):
+    for name in ("hier_eb", "hier_resid", "hybrid"):
         p, regimes, exps = fitted_reg_models[name].predict_with_details(X_edge)
         assert regimes[0] == "fallback_do"
         assert regimes[1] == "fallback_do"
         assert regimes[2] == "fallback_global"
+        assert regimes[3] == "known_field"
         assert len(exps) == 4 and all(isinstance(s, str) and len(s) > 0 for s in exps)
 
 
@@ -249,8 +269,9 @@ def test_determinism(reg_train_val):
     X_tr, y_tr, _, X_va, _, _ = reg_train_val
     builders = {
         "huber": lambda: make_huber_reg("R1_ext", alpha=10.0),
-        "catboost": lambda: make_catboost_reg("R0_core8", depth=2, iterations=80, random_seed=42),
-        "hier_resid": lambda: make_hierarchical_eb(m_field=1.0, m_do=2.0, stat="median", residual_features=(CL,)),
+        "catboost": lambda: make_catboost_reg("R_compact", depth=2, iterations=80, random_seed=42),
+        "track_a_ens": lambda: make_track_a_ensemble("R_compact", train_cap=25.0, random_seed=42),
+        "hier_resid": lambda: make_hierarchical_eb(m_field=2.0, m_do=1.0, m_plast=2.0, stat="mean", target_transform="sqrt", train_cap=25.0, residual_features=(CL,)),
     }
     for name, b in builders.items():
         p1 = predict_positive(b().fit(X_tr, y_tr), X_va)

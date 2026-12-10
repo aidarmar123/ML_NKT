@@ -1,4 +1,4 @@
-"""Regression model factories (Track A env-only & Track B hierarchical EB + residual) and intervals."""
+"""Regression model factories (Track A env-only, Track B hierarchical EB/hybrid) and intervals."""
 
 from __future__ import annotations
 
@@ -11,14 +11,17 @@ from catboost import CatBoostRegressor
 from scipy.stats import trim_mean
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.dummy import DummyRegressor
+from sklearn.ensemble import ExtraTreesRegressor, RandomForestRegressor
 from sklearn.linear_model import HuberRegressor, QuantileRegressor, Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVR
 
 from src.regression.data import (
     DO,
     FIELD,
     MISSING_CATEGORY,
+    PLAST,
     REG_CATS,
     assert_no_forbidden_regression_columns,
 )
@@ -29,7 +32,7 @@ from src.regression.features import (
 )
 
 
-def _agg_log(vals: np.ndarray, stat: str) -> float:
+def _agg_stat(vals: np.ndarray, stat: str) -> float:
     arr = np.asarray(vals, dtype=float)
     if stat == "mean":
         return float(np.mean(arr))
@@ -40,6 +43,27 @@ def _agg_log(vals: np.ndarray, stat: str) -> float:
             return float(trim_mean(arr, proportiontocut=0.1))
         return float(np.median(arr))
     raise ValueError(f"Unknown stat: {stat}")
+
+
+def _fwd_target(yv: np.ndarray, transform: str) -> np.ndarray:
+    if transform == "log":
+        return np.log(yv)
+    if transform == "sqrt":
+        return np.sqrt(yv)
+    if transform == "raw":
+        return yv.copy()
+    raise ValueError(f"Unknown target_transform: {transform}")
+
+
+def _inv_target(zv: np.ndarray, transform: str, min_val: float = 0.1, max_val: float = 150.0) -> np.ndarray:
+    z = np.asarray(zv, dtype=float)
+    if transform == "log":
+        return np.clip(np.exp(np.clip(z, -2.5, 5.05)), min_val, max_val)
+    if transform == "sqrt":
+        return np.clip(np.maximum(z, np.sqrt(min_val)) ** 2, min_val, max_val)
+    if transform == "raw":
+        return np.clip(z, min_val, max_val)
+    raise ValueError(f"Unknown target_transform: {transform}")
 
 
 def _transform_resid_col(series: pd.Series, col: str) -> np.ndarray:
@@ -66,51 +90,155 @@ class ClippedRegressor(BaseEstimator, RegressorMixin):
         return np.clip(raw, self.min_val, self.max_val)
 
 
-class LogTargetRegressor(BaseEstimator, RegressorMixin):
-    """Train regressor in log(y) space and safely exponentiate back to mm/year (> 0)."""
+class TargetTransformRegressor(BaseEstimator, RegressorMixin):
+    """Train regressor with target transform (log/sqrt/raw), optional train-only cap, and Duan smearing."""
 
-    def __init__(self, estimator: Any, min_log: float = -2.0, max_log: float = 5.0):
+    def __init__(
+        self,
+        estimator: Any,
+        target_transform: str = "log",
+        train_cap: float | None = None,
+        use_duan_smearing: bool = False,
+        min_val: float = 0.1,
+        max_val: float = 150.0,
+    ):
         self.estimator = estimator
-        self.min_log = min_log
-        self.max_log = max_log
+        self.target_transform = target_transform
+        self.train_cap = train_cap
+        self.use_duan_smearing = use_duan_smearing
+        self.min_val = min_val
+        self.max_val = max_val
 
     def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray):
         yv = np.asarray(y, dtype=float)
         if np.any(yv <= 0):
-            raise ValueError("LogTargetRegressor requires strictly positive targets")
-        self.estimator_ = copy.deepcopy(self.estimator).fit(X, np.log(yv))
+            raise ValueError("TargetTransformRegressor requires strictly positive targets")
+        y_fit = np.minimum(yv, float(self.train_cap)) if self.train_cap is not None else yv
+        z_fit = _fwd_target(y_fit, self.target_transform)
+        self.estimator_ = copy.deepcopy(self.estimator).fit(X, z_fit)
+        self.smear_factor_ = 1.0
+        if self.use_duan_smearing and self.target_transform == "log":
+            p_tr = _inv_target(self.estimator_.predict(X), "log", self.min_val, self.max_val)
+            self.smear_factor_ = float(np.clip(np.mean(y_fit / p_tr), 0.5, 3.0))
         return self
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
         z = np.asarray(self.estimator_.predict(X), dtype=float)
-        return np.exp(np.clip(z, self.min_log, self.max_log))
+        p = _inv_target(z, self.target_transform, self.min_val, self.max_val)
+        return np.clip(p * self.smear_factor_, self.min_val, self.max_val)
 
 
-class HierarchicalEBRegressor(BaseEstimator, RegressorMixin):
-    """3-level Empirical Bayes shrinkage (Field -> DO -> Global) in log(y) + optional within-field residual."""
+class LogTargetRegressor(TargetTransformRegressor):
+    """Backward-compatible log(y) regressor wrapper."""
 
-    def __init__(
-        self,
-        m_field: float = 1.0,
-        m_do: float = 2.0,
-        stat: str = "mean",
-        residual_features: tuple[str, ...] | list[str] | None = None,
-        residual_alpha: float = 5.0,
-        residual_epsilon: float = 1.35,
-        min_log: float = -2.0,
-        max_log: float = 5.0,
-    ):
-        self.m_field = m_field
-        self.m_do = m_do
-        self.stat = stat
-        self.residual_features = residual_features
-        self.residual_alpha = residual_alpha
-        self.residual_epsilon = residual_epsilon
+    def __init__(self, estimator: Any, min_log: float = -2.0, max_log: float = 5.0):
+        super().__init__(
+            estimator=estimator,
+            target_transform="log",
+            train_cap=None,
+            use_duan_smearing=False,
+            min_val=float(np.exp(min_log)),
+            max_val=float(np.exp(max_log)),
+        )
         self.min_log = min_log
         self.max_log = max_log
 
+
+class TrackAEnsembleRegressor(BaseEstimator, RegressorMixin):
+    """Weighted ensemble of diverse Track A (env-only) regressors."""
+
+    def __init__(self, members: list[tuple[str, Any, float]]):
+        self.members = members
+
+    def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray):
+        self.fitted_members_: list[tuple[str, Any, float]] = []
+        w_sum = sum(w for _, _, w in self.members)
+        for name, est, w in self.members:
+            fitted = copy.deepcopy(est).fit(X, y)
+            self.fitted_members_.append((name, fitted, float(w) / float(w_sum)))
+        return self
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        pred = np.zeros(len(X), dtype=float)
+        for _, est, w in self.fitted_members_:
+            pred += w * np.asarray(est.predict(X), dtype=float)
+        return np.clip(pred, 0.1, 150.0)
+
+
+class HierarchicalEBRegressor(BaseEstimator, RegressorMixin):
+    """Empirical Bayes hierarchy (Plast -> Field -> DO -> Global) + optional within-field residual."""
+
+    def __init__(
+        self,
+        m_field: float = 2.0,
+        m_do: float = 1.0,
+        m_plast: float | None = None,
+        stat: str = "mean",
+        target_transform: str = "log",
+        train_cap: float | None = None,
+        use_duan_smearing: bool = False,
+        residual_features: tuple[str, ...] | list[str] | None = None,
+        residual_model: str = "ridge",
+        residual_alpha: float = 20.0,
+        residual_epsilon: float = 1.35,
+        min_val: float = 0.1,
+        max_val: float = 150.0,
+    ):
+        self.m_field = m_field
+        self.m_do = m_do
+        self.m_plast = m_plast
+        self.stat = stat
+        self.target_transform = target_transform
+        self.train_cap = train_cap
+        self.use_duan_smearing = use_duan_smearing
+        self.residual_features = residual_features
+        self.residual_model = residual_model
+        self.residual_alpha = residual_alpha
+        self.residual_epsilon = residual_epsilon
+        self.min_val = min_val
+        self.max_val = max_val
+
     def _clean_key(self, series: pd.Series) -> np.ndarray:
         return series.where(series.notna(), MISSING_CATEGORY).astype(str).str.strip().to_numpy()
+
+    def _base_lookup(
+        self,
+        dos: np.ndarray,
+        fields: np.ndarray,
+        plasts: np.ndarray | None,
+    ) -> tuple[np.ndarray, list[str], list[str], np.ndarray]:
+        z_base = np.empty(len(fields), dtype=float)
+        regimes: list[str] = []
+        base_descs: list[str] = []
+        known_mask = np.zeros(len(fields), dtype=float)
+
+        for i in range(len(fields)):
+            f = str(fields[i])
+            d = str(dos[i])
+            pl = str(plasts[i]) if plasts is not None else ""
+            if self.m_plast is not None and plasts is not None and (f, pl) in self.plast_z_:
+                z_base[i] = self.plast_z_[(f, pl)]
+                regimes.append("known_field")
+                known_mask[i] = 1.0
+                base_mm = float(_inv_target(np.array([z_base[i]]), self.target_transform, self.min_val, self.max_val)[0]) * self.smear_factor_
+                base_descs.append(f"база {f}/{pl}={base_mm:.2f} мм/год (n={self.plast_n_[(f, pl)]})")
+            elif f in self.field_z_:
+                z_base[i] = self.field_z_[f]
+                regimes.append("known_field")
+                known_mask[i] = 1.0
+                base_mm = float(_inv_target(np.array([z_base[i]]), self.target_transform, self.min_val, self.max_val)[0]) * self.smear_factor_
+                base_descs.append(f"база {f}={base_mm:.2f} мм/год (n={self.field_n_[f]})")
+            elif d in self.do_z_:
+                z_base[i] = self.do_z_[d]
+                regimes.append("fallback_do")
+                base_mm = float(_inv_target(np.array([z_base[i]]), self.target_transform, self.min_val, self.max_val)[0]) * self.smear_factor_
+                base_descs.append(f"fallback_do {d}={base_mm:.2f} мм/год")
+            else:
+                z_base[i] = self.z_global_
+                regimes.append("fallback_global")
+                base_mm = float(_inv_target(np.array([z_base[i]]), self.target_transform, self.min_val, self.max_val)[0]) * self.smear_factor_
+                base_descs.append(f"fallback_global={base_mm:.2f} мм/год")
+        return z_base, regimes, base_descs, known_mask
 
     def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray):
         assert_no_forbidden_regression_columns(X, allow_hierarchy=True)
@@ -121,16 +249,18 @@ class HierarchicalEBRegressor(BaseEstimator, RegressorMixin):
         if np.any(yv <= 0):
             raise ValueError("Target values must be strictly positive")
 
-        z = np.log(yv)
+        y_fit = np.minimum(yv, float(self.train_cap)) if self.train_cap is not None else yv
+        z = _fwd_target(y_fit, self.target_transform)
         dos = self._clean_key(X[DO])
         fields = self._clean_key(X[FIELD])
+        plasts = self._clean_key(X[PLAST]) if (self.m_plast is not None and PLAST in X.columns) else None
 
-        self.z_global_ = _agg_log(z, self.stat)
+        self.z_global_ = _agg_stat(z, self.stat)
         self.do_z_: dict[str, float] = {}
         for d in np.unique(dos):
             vals = z[dos == d]
             self.do_z_[str(d)] = float(
-                (len(vals) * _agg_log(vals, self.stat) + self.m_do * self.z_global_)
+                (len(vals) * _agg_stat(vals, self.stat) + self.m_do * self.z_global_)
                 / (len(vals) + self.m_do)
             )
 
@@ -140,26 +270,38 @@ class HierarchicalEBRegressor(BaseEstimator, RegressorMixin):
         for f in np.unique(fields):
             mask = fields == f
             vals = z[mask]
-            # Majority DO for this field on train fold
             d_vals, d_counts = np.unique(dos[mask], return_counts=True)
             d_dom = str(d_vals[int(np.argmax(d_counts))])
             prior = self.do_z_.get(d_dom, self.z_global_)
             self.field_z_[str(f)] = float(
-                (len(vals) * _agg_log(vals, self.stat) + self.m_field * prior)
+                (len(vals) * _agg_stat(vals, self.stat) + self.m_field * prior)
                 / (len(vals) + self.m_field)
             )
             self.field_raw_median_[str(f)] = float(np.median(yv[mask]))
             self.field_n_[str(f)] = int(len(vals))
 
-        z_base_tr = np.array(
-            [self.field_z_.get(f, self.do_z_.get(d, self.z_global_)) for f, d in zip(fields, dos)],
-            dtype=float,
-        )
+        self.plast_z_: dict[tuple[str, str], float] = {}
+        self.plast_n_: dict[tuple[str, str], int] = {}
+        if self.m_plast is not None and plasts is not None:
+            for f in np.unique(fields):
+                f_mask = fields == f
+                for pl in np.unique(plasts[f_mask]):
+                    mask = f_mask & (plasts == pl)
+                    vals = z[mask]
+                    self.plast_z_[(str(f), str(pl))] = float(
+                        (len(vals) * _agg_stat(vals, self.stat) + self.m_plast * self.field_z_[str(f)])
+                        / (len(vals) + self.m_plast)
+                    )
+                    self.plast_n_[(str(f), str(pl))] = int(len(vals))
+
+        self.smear_factor_ = 1.0
+        z_base_tr, _, _, _ = self._base_lookup(dos, fields, plasts)
 
         self.resid_cols_ = tuple(self.residual_features) if self.residual_features else ()
         self.resid_model_: Pipeline | None = None
         self.feat_field_med_: dict[str, dict[str, float]] = {}
         self.feat_global_med_: dict[str, float] = {}
+        self.resid_clip_ = float(max(1.5, 2.5 * float(np.std(z - z_base_tr)))) if len(z) > 1 else 1.5
 
         if self.resid_cols_:
             Xc = np.zeros((len(X), len(self.resid_cols_)), dtype=float)
@@ -177,49 +319,45 @@ class HierarchicalEBRegressor(BaseEstimator, RegressorMixin):
                 for i, (val, f) in enumerate(zip(arr, fields)):
                     Xc[i, j] = 0.0 if not np.isfinite(val) else float(val - f_meds.get(str(f), g_med))
 
-            # Fit robust Huber residual model; guard against degenerate all-zero centered columns
             if np.any(np.std(Xc, axis=0) > 1e-12):
-                self.resid_model_ = Pipeline(
-                    [
-                        ("scale", StandardScaler()),
-                        (
-                            "huber",
-                            HuberRegressor(
-                                alpha=self.residual_alpha,
-                                epsilon=self.residual_epsilon,
-                                max_iter=1000,
-                            ),
-                        ),
-                    ]
-                )
+                if self.residual_model == "ridge":
+                    reg = Ridge(alpha=float(self.residual_alpha))
+                elif self.residual_model == "huber":
+                    reg = HuberRegressor(
+                        alpha=float(self.residual_alpha),
+                        epsilon=float(self.residual_epsilon),
+                        max_iter=1000,
+                    )
+                else:
+                    raise ValueError(f"Unknown residual_model: {self.residual_model}")
+                self.resid_model_ = Pipeline([("scale", StandardScaler()), ("reg", reg)])
                 self.resid_model_.fit(Xc, z - z_base_tr)
+
+        if self.use_duan_smearing and self.target_transform == "log":
+            z_tr_hat = z_base_tr.copy()
+            if self.resid_model_ is not None:
+                z_tr_hat += np.clip(self.resid_model_.predict(Xc), -self.resid_clip_, self.resid_clip_)
+            p_tr = _inv_target(z_tr_hat, "log", self.min_val, self.max_val)
+            self.smear_factor_ = float(np.clip(np.mean(y_fit / p_tr), 0.5, 3.0))
+
         return self
+
+    def field_eb_mm_yr(self, field: str) -> float:
+        """Return shrunk field-level baseline in mm/year (used for shrinkage plot)."""
+        val = float(_inv_target(np.array([self.field_z_[field]]), self.target_transform, self.min_val, self.max_val)[0])
+        return float(np.clip(val * self.smear_factor_, self.min_val, self.max_val))
+
+    def global_eb_mm_yr(self) -> float:
+        val = float(_inv_target(np.array([self.z_global_]), self.target_transform, self.min_val, self.max_val)[0])
+        return float(np.clip(val * self.smear_factor_, self.min_val, self.max_val))
 
     def predict_with_details(self, X: pd.DataFrame) -> tuple[np.ndarray, list[str], list[str]]:
         assert_no_forbidden_regression_columns(X, allow_hierarchy=True)
         dos = self._clean_key(X[DO])
         fields = self._clean_key(X[FIELD])
+        plasts = self._clean_key(X[PLAST]) if (self.m_plast is not None and PLAST in X.columns) else None
 
-        z_base = np.empty(len(X), dtype=float)
-        regimes: list[str] = []
-        base_descs: list[str] = []
-        known_mask = np.zeros(len(X), dtype=float)
-
-        for i, (f, d) in enumerate(zip(fields, dos)):
-            if f in self.field_z_:
-                z_base[i] = self.field_z_[f]
-                regimes.append("known_field")
-                known_mask[i] = 1.0
-                base_descs.append(f"база {f}={np.exp(z_base[i]):.2f} мм/год (n={self.field_n_[f]})")
-            elif d in self.do_z_:
-                z_base[i] = self.do_z_[d]
-                regimes.append("fallback_do")
-                base_descs.append(f"fallback_do {d}={np.exp(z_base[i]):.2f} мм/год")
-            else:
-                z_base[i] = self.z_global_
-                regimes.append("fallback_global")
-                base_descs.append(f"fallback_global={np.exp(z_base[i]):.2f} мм/год")
-
+        z_base, regimes, base_descs, known_mask = self._base_lookup(dos, fields, plasts)
         adj = np.zeros(len(X), dtype=float)
         explanations: list[str] = []
 
@@ -231,17 +369,26 @@ class HierarchicalEBRegressor(BaseEstimator, RegressorMixin):
                 f_meds = self.feat_field_med_[col]
                 for i, (val, f) in enumerate(zip(arr, fields)):
                     Xc[i, j] = 0.0 if not np.isfinite(val) else float(val - f_meds.get(str(f), g_med))
-            adj = self.resid_model_.predict(Xc) * known_mask
-            # Clip residual log-shift safely to +/- 1.5 (~0.22x to ~4.5x) to avoid sensor outlier explosion
-            adj = np.clip(adj, -1.5, 1.5)
+            adj = np.clip(self.resid_model_.predict(Xc), -self.resid_clip_, self.resid_clip_) * known_mask
             sc = self.resid_model_.named_steps["scale"]
-            coefs = self.resid_model_.named_steps["huber"].coef_
+            coefs = self.resid_model_.named_steps["reg"].coef_
             Z_sc = sc.transform(Xc)
             for i in range(len(X)):
                 if known_mask[i] > 0:
                     contribs = Z_sc[i] * coefs
                     top_j = np.argsort(-np.abs(contribs))[:2]
-                    parts = [f"{self.resid_cols_[j]} (×{np.exp(contribs[j]):.2f})" for j in top_j if abs(contribs[j]) > 1e-4]
+                    if self.target_transform == "log":
+                        parts = [
+                            f"{self.resid_cols_[j]} (×{np.exp(np.clip(contribs[j], -1.5, 1.5)):.2f})"
+                            for j in top_j
+                            if abs(contribs[j]) > 1e-4
+                        ]
+                    else:
+                        parts = [
+                            f"{self.resid_cols_[j]} ({contribs[j]:+.2f})"
+                            for j in top_j
+                            if abs(contribs[j]) > 1e-4
+                        ]
                     extra = ("; " + ", ".join(parts)) if parts else ""
                     explanations.append(base_descs[i] + extra)
                 else:
@@ -249,7 +396,35 @@ class HierarchicalEBRegressor(BaseEstimator, RegressorMixin):
         else:
             explanations = base_descs
 
-        y_pred = np.exp(np.clip(z_base + adj, self.min_log, self.max_log))
+        y_pred = _inv_target(z_base + adj, self.target_transform, self.min_val, self.max_val) * self.smear_factor_
+        return np.clip(y_pred, self.min_val, self.max_val), regimes, explanations
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        y_pred, _, _ = self.predict_with_details(X)
+        return y_pred
+
+
+class HybridEBEnvRegressor(BaseEstimator, RegressorMixin):
+    """Weighted blend of Track B HierarchicalEBRegressor and Track A env-only ensemble."""
+
+    def __init__(self, eb_estimator: HierarchicalEBRegressor, env_estimator: Any, w_eb: float = 0.75):
+        self.eb_estimator = eb_estimator
+        self.env_estimator = env_estimator
+        self.w_eb = float(w_eb)
+
+    def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray):
+        self.eb_ = copy.deepcopy(self.eb_estimator).fit(X, y)
+        self.env_ = copy.deepcopy(self.env_estimator).fit(X, y)
+        return self
+
+    def predict_with_details(self, X: pd.DataFrame) -> tuple[np.ndarray, list[str], list[str]]:
+        p_eb, regimes, eb_exps = self.eb_.predict_with_details(X)
+        p_env = np.asarray(self.env_.predict(X), dtype=float)
+        y_pred = np.clip(self.w_eb * p_eb + (1.0 - self.w_eb) * p_env, 0.1, 150.0)
+        explanations = [
+            f"{exp}; среда={pe:.2f} (вес {1.0 - self.w_eb:.0%})"
+            for exp, pe in zip(eb_exps, p_env)
+        ]
         return y_pred, regimes, explanations
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
@@ -321,50 +496,163 @@ def make_ridge_reg(
     feature_set: str = "R0_core8",
     alpha: float = 10.0,
     use_log_target: bool = True,
+    target_transform: str | None = None,
+    train_cap: float | None = None,
+    use_duan_smearing: bool = False,
 ) -> Any:
     pipe = Pipeline([("prep", build_linear_reg_preprocessor(feature_set)), ("model", Ridge(alpha=alpha))])
-    return LogTargetRegressor(pipe) if use_log_target else ClippedRegressor(pipe, min_val=0.1)
+    tt = target_transform if target_transform is not None else ("log" if use_log_target else "raw")
+    return TargetTransformRegressor(
+        pipe,
+        target_transform=tt,
+        train_cap=train_cap,
+        use_duan_smearing=use_duan_smearing,
+    )
 
 
 def make_huber_reg(
     feature_set: str = "R0_core8",
     alpha: float = 10.0,
     epsilon: float = 1.35,
-) -> LogTargetRegressor:
+    target_transform: str = "log",
+    train_cap: float | None = None,
+    use_duan_smearing: bool = False,
+) -> TargetTransformRegressor:
     pipe = Pipeline(
         [
             ("prep", build_linear_reg_preprocessor(feature_set)),
             ("model", HuberRegressor(alpha=alpha, epsilon=epsilon, max_iter=1000)),
         ]
     )
-    return LogTargetRegressor(pipe)
+    return TargetTransformRegressor(
+        pipe,
+        target_transform=target_transform,
+        train_cap=train_cap,
+        use_duan_smearing=use_duan_smearing,
+    )
 
 
 def make_quantile_l1_reg(
     feature_set: str = "R0_core8",
     alpha: float = 0.2,
-) -> LogTargetRegressor:
+) -> TargetTransformRegressor:
     pipe = Pipeline(
         [
             ("prep", build_linear_reg_preprocessor(feature_set)),
             ("model", QuantileRegressor(quantile=0.5, alpha=alpha, solver="highs")),
         ]
     )
-    return LogTargetRegressor(pipe)
+    return TargetTransformRegressor(pipe, target_transform="log")
+
+
+def make_svr_reg(
+    feature_set: str = "R_compact",
+    C: float = 1.5,
+    epsilon: float = 0.15,
+    target_transform: str = "sqrt",
+    train_cap: float | None = 25.0,
+    use_duan_smearing: bool = False,
+) -> TargetTransformRegressor:
+    pipe = Pipeline(
+        [
+            ("prep", build_linear_reg_preprocessor(feature_set)),
+            ("model", SVR(C=C, epsilon=epsilon, kernel="rbf")),
+        ]
+    )
+    return TargetTransformRegressor(
+        pipe,
+        target_transform=target_transform,
+        train_cap=train_cap,
+        use_duan_smearing=use_duan_smearing,
+    )
+
+
+def make_rf_reg(
+    feature_set: str = "R_compact",
+    n_estimators: int = 300,
+    max_depth: int = 5,
+    min_samples_leaf: int = 4,
+    max_features: str | float = "sqrt",
+    target_transform: str = "sqrt",
+    train_cap: float | None = 25.0,
+    use_duan_smearing: bool = False,
+    random_seed: int = 42,
+) -> TargetTransformRegressor:
+    pipe = Pipeline(
+        [
+            ("prep", build_linear_reg_preprocessor(feature_set)),
+            (
+                "model",
+                RandomForestRegressor(
+                    n_estimators=n_estimators,
+                    max_depth=max_depth,
+                    min_samples_leaf=min_samples_leaf,
+                    max_features=max_features,
+                    random_state=random_seed,
+                    n_jobs=1,
+                ),
+            ),
+        ]
+    )
+    return TargetTransformRegressor(
+        pipe,
+        target_transform=target_transform,
+        train_cap=train_cap,
+        use_duan_smearing=use_duan_smearing,
+    )
+
+
+def make_et_reg(
+    feature_set: str = "R_compact",
+    n_estimators: int = 300,
+    max_depth: int = 6,
+    min_samples_leaf: int = 3,
+    max_features: str | float = 0.7,
+    target_transform: str = "sqrt",
+    train_cap: float | None = 25.0,
+    use_duan_smearing: bool = False,
+    random_seed: int = 42,
+) -> TargetTransformRegressor:
+    pipe = Pipeline(
+        [
+            ("prep", build_linear_reg_preprocessor(feature_set)),
+            (
+                "model",
+                ExtraTreesRegressor(
+                    n_estimators=n_estimators,
+                    max_depth=max_depth,
+                    min_samples_leaf=min_samples_leaf,
+                    max_features=max_features,
+                    random_state=random_seed,
+                    n_jobs=1,
+                ),
+            ),
+        ]
+    )
+    return TargetTransformRegressor(
+        pipe,
+        target_transform=target_transform,
+        train_cap=train_cap,
+        use_duan_smearing=use_duan_smearing,
+    )
 
 
 def make_catboost_reg(
     feature_set: str = "R0_core8",
-    depth: int = 2,
-    iterations: int = 100,
+    depth: int = 3,
+    iterations: int = 150,
     learning_rate: float = 0.03,
     l2_leaf_reg: float = 10.0,
+    loss_function: str = "RMSE",
+    target_transform: str = "sqrt",
+    train_cap: float | None = None,
+    use_duan_smearing: bool = False,
     include_esp: bool = False,
     random_seed: int = 42,
-) -> LogTargetRegressor:
+) -> TargetTransformRegressor:
     cat_cols = list(REG_CATS) if include_esp else []
     cb = CatBoostRegressor(
-        loss_function="MAE",
+        loss_function=loss_function,
         depth=depth,
         iterations=iterations,
         learning_rate=learning_rate,
@@ -381,25 +669,123 @@ def make_catboost_reg(
             ("model", cb),
         ]
     )
-    return LogTargetRegressor(pipe)
+    return TargetTransformRegressor(
+        pipe,
+        target_transform=target_transform,
+        train_cap=train_cap,
+        use_duan_smearing=use_duan_smearing,
+    )
+
+
+def make_track_a_ensemble(
+    feature_set: str = "R_compact",
+    train_cap: float | None = 25.0,
+    include_ridge: bool = False,
+    random_seed: int = 42,
+) -> TrackAEnsembleRegressor:
+    members: list[tuple[str, Any, float]] = [
+        (
+            "et",
+            make_et_reg(
+                feature_set=feature_set,
+                max_depth=6,
+                min_samples_leaf=3,
+                max_features=0.7,
+                target_transform="sqrt",
+                train_cap=train_cap,
+                random_seed=random_seed,
+            ),
+            0.35 if include_ridge else 0.45,
+        ),
+        (
+            "rf",
+            make_rf_reg(
+                feature_set=feature_set,
+                max_depth=5,
+                min_samples_leaf=4,
+                max_features="sqrt",
+                target_transform="sqrt",
+                train_cap=train_cap,
+                random_seed=random_seed,
+            ),
+            0.25 if include_ridge else 0.30,
+        ),
+        (
+            "cb_rmse",
+            make_catboost_reg(
+                feature_set=feature_set,
+                depth=3,
+                iterations=150,
+                learning_rate=0.03,
+                l2_leaf_reg=10.0,
+                loss_function="RMSE",
+                target_transform="sqrt",
+                train_cap=train_cap,
+                random_seed=random_seed,
+            ),
+            0.20 if include_ridge else 0.25,
+        ),
+    ]
+    if include_ridge:
+        members.append(
+            (
+                "ridge",
+                make_ridge_reg(
+                    feature_set=feature_set,
+                    alpha=50.0,
+                    target_transform="raw",
+                    train_cap=train_cap,
+                ),
+                0.20,
+            )
+        )
+    return TrackAEnsembleRegressor(members=members)
 
 
 def make_hierarchical_eb(
-    m_field: float = 1.0,
-    m_do: float = 2.0,
+    m_field: float = 2.0,
+    m_do: float = 1.0,
+    m_plast: float | None = None,
     stat: str = "mean",
+    target_transform: str = "log",
+    train_cap: float | None = None,
+    use_duan_smearing: bool = False,
     residual_features: tuple[str, ...] | list[str] | None = None,
-    residual_alpha: float = 5.0,
+    residual_model: str = "ridge",
+    residual_alpha: float = 20.0,
     residual_epsilon: float = 1.35,
 ) -> HierarchicalEBRegressor:
     return HierarchicalEBRegressor(
         m_field=m_field,
         m_do=m_do,
+        m_plast=m_plast,
         stat=stat,
+        target_transform=target_transform,
+        train_cap=train_cap,
+        use_duan_smearing=use_duan_smearing,
         residual_features=tuple(residual_features) if residual_features else None,
+        residual_model=residual_model,
         residual_alpha=residual_alpha,
         residual_epsilon=residual_epsilon,
     )
+
+
+def make_hybrid_reg(
+    eb_params: dict[str, Any],
+    env_feature_set: str = "R_compact",
+    env_train_cap: float | None = 25.0,
+    env_include_ridge: bool = False,
+    w_eb: float = 0.75,
+    random_seed: int = 42,
+) -> HybridEBEnvRegressor:
+    eb = make_hierarchical_eb(**eb_params)
+    env = make_track_a_ensemble(
+        feature_set=env_feature_set,
+        train_cap=env_train_cap,
+        include_ridge=env_include_ridge,
+        random_seed=random_seed,
+    )
+    return HybridEBEnvRegressor(eb_estimator=eb, env_estimator=env, w_eb=w_eb)
 
 
 def build_reg_model_from_spec(
@@ -416,14 +802,39 @@ def build_reg_model_from_spec(
         return make_ridge_reg(feature_set=feature_set, use_log_target=False, **params)
     if family == "ridge_log":
         return make_ridge_reg(feature_set=feature_set, use_log_target=True, **params)
+    if family == "ridge":
+        return make_ridge_reg(feature_set=feature_set, **params)
     if family == "huber_log":
         return make_huber_reg(feature_set=feature_set, **params)
     if family == "quantile_l1_log":
         return make_quantile_l1_reg(feature_set=feature_set, **params)
+    if family == "svr":
+        return make_svr_reg(feature_set=feature_set, **params)
+    if family == "rf":
+        return make_rf_reg(feature_set=feature_set, random_seed=random_seed, **params)
+    if family == "et":
+        return make_et_reg(feature_set=feature_set, random_seed=random_seed, **params)
     if family == "catboost_log":
-        return make_catboost_reg(feature_set=feature_set, random_seed=random_seed, **params)
+        return make_catboost_reg(
+            feature_set=feature_set,
+            loss_function="MAE",
+            target_transform="log",
+            random_seed=random_seed,
+            **params,
+        )
+    if family == "catboost_rmse":
+        return make_catboost_reg(
+            feature_set=feature_set,
+            loss_function="RMSE",
+            random_seed=random_seed,
+            **params,
+        )
+    if family == "track_a_ens":
+        return make_track_a_ensemble(feature_set=feature_set, random_seed=random_seed, **params)
     if family == "field_median":
-        return make_hierarchical_eb(m_field=0.0, m_do=0.0, stat="median")
+        return make_hierarchical_eb(m_field=0.0, m_do=0.0, stat="median", target_transform="log")
     if family in ("hier_eb", "hier_resid"):
         return make_hierarchical_eb(**params)
+    if family == "hybrid_eb_env":
+        return make_hybrid_reg(random_seed=random_seed, **params)
     raise ValueError(f"Unknown regression family: {family}")

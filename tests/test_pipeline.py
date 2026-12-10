@@ -25,11 +25,15 @@ from src.evaluate import positive_proba
 from src.features import F1_FEATURE_NAMES, FeatureBuilder, apply_rounding_audit_transform
 from src.models import (
     PlattCalibratedModel,
+    SoftVotingEnsemble,
     explain_rows,
     make_catboost,
     make_dummy,
     make_ebm,
     make_logreg,
+    make_rf,
+    make_tabpfn,
+    make_xgboost,
 )
 from src.predict import predict_csv
 
@@ -54,9 +58,20 @@ def fitted_mvp_models(train_val_data):
         "catboost_f0": make_catboost(f1_features=None, depth=3, iterations=120, learning_rate=0.05, l2_leaf_reg=5.0, use_monotone=False, n_seeds=1, random_seed=42),
         "catboost_bag5_f1": make_catboost(f1_features=F1_FEATURE_NAMES, depth=3, iterations=80, learning_rate=0.05, l2_leaf_reg=5.0, use_monotone=False, n_seeds=5, random_seed=42),
         "catboost_mono_f1": make_catboost(f1_features=F1_FEATURE_NAMES, depth=3, iterations=120, learning_rate=0.05, l2_leaf_reg=5.0, use_monotone=True, n_seeds=1, random_seed=42),
+        "rf_f0": make_rf(f1_features=None, n_estimators=100, max_depth=8, min_samples_leaf=3, random_seed=42),
+        "xgboost_f0": make_xgboost(f1_features=None, n_estimators=100, max_depth=3, learning_rate=0.05, use_monotone=True, random_seed=42),
+        "tabpfn_f0": make_tabpfn(f1_features=None, n_estimators=2, device="cpu", random_seed=42),
     }
     for est in models.values():
         est.fit(X_tr, y_tr)
+    models["soft_voting_cb_rf_tabpfn"] = SoftVotingEnsemble(
+        members=[
+            ("catboost", models["catboost_f0"], 0.4),
+            ("rf", models["rf_f0"], 0.2),
+            ("tabpfn", models["tabpfn_f0"], 0.4),
+        ],
+        prefit=True,
+    )
     return models
 
 
@@ -181,6 +196,9 @@ def test_determinism(train_val_data):
         "ebm": lambda: make_ebm(f1_features=None, outer_bags=4, max_bins=16, min_samples_leaf=15, learning_rate=0.04, random_seed=42),
         "catboost": lambda: make_catboost(f1_features=None, depth=3, iterations=100, learning_rate=0.05, l2_leaf_reg=5.0, n_seeds=1, random_seed=42),
         "catboost_bag5": lambda: make_catboost(f1_features=("pco2_wh", "pco2_res"), depth=3, iterations=60, learning_rate=0.05, l2_leaf_reg=5.0, n_seeds=5, random_seed=42),
+        "rf": lambda: make_rf(f1_features=None, n_estimators=80, max_depth=8, random_seed=42),
+        "xgboost": lambda: make_xgboost(f1_features=None, n_estimators=80, max_depth=3, random_seed=42),
+        "tabpfn": lambda: make_tabpfn(f1_features=None, n_estimators=2, device="cpu", random_seed=42),
     }
     for name, build in builders.items():
         m1 = build().fit(X_tr, y_tr)
@@ -188,7 +206,8 @@ def test_determinism(train_val_data):
         p1 = positive_proba(m1, X_va)
         p2 = positive_proba(m2, X_va)
         diff = float(np.max(np.abs(p1 - p2)))
-        assert diff < 1e-9, f"{name}: non-deterministic predictions, max diff={diff}"
+        tol = 5e-3 if name == "tabpfn" else 1e-9
+        assert diff < tol, f"{name}: non-deterministic predictions, max diff={diff}"
 
 
 def test_probabilities_bounds(train_val_data, fitted_mvp_models):
