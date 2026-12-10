@@ -1,9 +1,6 @@
 const state = {
   rows: [],
   fileName: '',
-  predictions: new Map(),
-  predictionSource: '',
-  mode: 'fact', // 'fact' | 'model'
   hasRegression: false,
   elapsedMs: null,
   threshold: null,
@@ -23,14 +20,6 @@ const state = {
 };
 
 const $ = id => document.getElementById(id);
-
-const ALIASES = {
-  well: ['Cкважина', 'Скважина', 'скважина', 'Well', 'well', 'Номер скважины'],
-  corrosion: ['Факты выявления коррозии НКТ на скважине', 'Коррозия', 'коррозия'],
-  rate: ['Зафиксированная скорость коррозии, мм/год', 'Скорость коррозии', 'скорость коррозии'],
-  field: ['Месторождение', 'месторождение'],
-  depth: ['Глубина скважины, м', 'Глубина', 'глубина']
-};
 
 const RECOMMENDATIONS = {
   red: 'Срочный осмотр НКТ / усиленное ингибирование',
@@ -63,15 +52,6 @@ function toNumber(value) {
   return Number.isFinite(n) ? n : null;
 }
 
-function findColumn(keys, names) {
-  const lowerNames = names.map(n => n.toLowerCase().trim());
-  return (
-    keys.find(k => lowerNames.includes(k.toLowerCase().trim())) ||
-    keys.find(k => lowerNames.some(n => k.toLowerCase().includes(n))) ||
-    null
-  );
-}
-
 function getApiBase() {
   const saved = (localStorage.getItem('corrosionApiBase') || '').trim().replace(/\/+$/, '');
   if (saved) return saved;
@@ -100,63 +80,7 @@ function showValidationBanner(type, message) {
   el.hidden = false;
 }
 
-const REQUIRED_CSV_COLS = [
-  'Ca2+', 'Mg2+', 'Na+ K+', 'Cl-', 'SO42-', 'HCO3-', 'CO32-',
-  'рН воды, ед', 'Cредняя обводненность, %', 'Cредний дебит по жидкости, м3',
-  'Температура пластовая, оC', 'Давление на устье, атм', 'Давление пластовое, атм',
-  'CО2, мг/л', 'CO2, % мол,', 'Режим работы ЭЦН', 'Диаметр НКТ'
-];
-
-function validateTableHeaders(headers) {
-  if (!headers || !headers.length) {
-    return 'Файл пустой или не содержит заголовков столбцов.';
-  }
-  const cleanSet = new Set(headers.map(h => String(h).trim()));
-  const missing = REQUIRED_CSV_COLS.filter(c => !cleanSet.has(c));
-  if (missing.length) {
-    return `Ошибка валидации таблицы: отсутствуют обязательные столбцы (${missing.length} шт.): ${missing.join(', ')}`;
-  }
-  return null;
-}
-
-
-function parseCSV(text) {
-  const lines = text.replace(/^\ufeff/, '').split(/\r?\n/).filter(Boolean);
-  if (!lines.length) return { headers: [], rows: [] };
-  const delimiter = (lines[0].match(/;/g) || []).length > (lines[0].match(/,/g) || []).length ? ';' : ',';
-
-  const parseLine = line => {
-    const out = [];
-    let cur = '';
-    let quoted = false;
-    for (let i = 0; i < line.length; i += 1) {
-      const ch = line[i];
-      if (ch === '"' && line[i + 1] === '"') {
-        cur += '"';
-        i += 1;
-      } else if (ch === '"') {
-        quoted = !quoted;
-      } else if (ch === delimiter && !quoted) {
-        out.push(cur);
-        cur = '';
-      } else {
-        cur += ch;
-      }
-    }
-    out.push(cur);
-    return out;
-  };
-
-  const headers = parseLine(lines[0]).map(h => h.trim());
-  const rows = lines.slice(1).map(line => {
-    const vals = parseLine(line);
-    return Object.fromEntries(headers.map((h, idx) => [h, vals[idx] ?? '']));
-  });
-
-  return { headers, rows };
-}
-
-/* ---------- Data & ML_NKT (cls + reg) Contract ---------- */
+/* ---------- ML_NKT (cls + reg) Contract ---------- */
 
 function normalizeZone(rawZone, predLabel, prob, threshold) {
   if (rawZone !== undefined && rawZone !== null && String(rawZone).trim() !== '') {
@@ -230,148 +154,44 @@ function normalizePrediction(record) {
   };
 }
 
-function parseLocalRow(row, keys, idx) {
-  const wellKey = findColumn(keys, ALIASES.well);
-  const corKey = findColumn(keys, ALIASES.corrosion);
-  const rateKey = findColumn(keys, ALIASES.rate);
-  const fieldKey = findColumn(keys, ALIASES.field);
-  const depthKey = findColumn(keys, ALIASES.depth);
-
-  return {
-    index: idx,
-    well: String(row[wellKey] ?? '—').trim() || '—',
-    corrosion: toNumber(row[corKey]),
-    rate: toNumber(row[rateKey]),
-    field: String(row[fieldKey] ?? '—').trim() || '—',
-    depth: toNumber(row[depthKey]),
-    prediction: null
-  };
-}
-
 function getRowMetrics(row) {
   const p = row.prediction;
   const isRatePredicted = Boolean(p && p.predRate !== null);
   const displayRate = isRatePredicted ? p.predRate : null;
 
-  if (p && p.prob !== null) {
-    const pct = Math.round(p.prob * 1000) / 10;
-    const zoneMap = {
-      red: { label: 'Красная зона', pill: 'pill-red', riskClass: 'risk-red', order: 1 },
-      yellow: { label: 'Жёлтая зона', pill: 'pill-yellow', riskClass: 'risk-yellow', order: 2 },
-      green: { label: 'Зелёная зона', pill: 'pill-green', riskClass: 'risk-green', order: 3 },
-      unknown: { label: 'Нет оценки', pill: 'pill-muted', riskClass: '', order: 4 }
-    };
-    const z = zoneMap[p.zone] || zoneMap.unknown;
-    return {
-      riskPct: pct,
-      zone: p.zone,
-      statusLabel: z.label,
-      pillClass: z.pill,
-      riskClass: z.riskClass,
-      zoneOrder: z.order,
-      rank: p.rank,
-      explanation: p.explanation,
-      topFactors: p.topFactors || [],
-      recommendation: p.recommendation || RECOMMENDATIONS[p.zone] || RECOMMENDATIONS.unknown,
-      threshold: p.threshold,
-      redThreshold: p.redThreshold,
-      displayRate,
-      isRatePredicted,
-      predP10: p.predP10,
-      predP90: p.predP90,
-      predictionRegime: p.predictionRegime,
-      rateExplanation: p.rateExplanation,
-      isModel: true
-    };
-  }
+  const pct = p && p.prob !== null ? Math.round(p.prob * 1000) / 10 : null;
+  const zone = p ? p.zone : 'unknown';
+  const zoneMap = {
+    red: { label: 'Красная зона', pill: 'pill-red', riskClass: 'risk-red', order: 1 },
+    yellow: { label: 'Жёлтая зона', pill: 'pill-yellow', riskClass: 'risk-yellow', order: 2 },
+    green: { label: 'Зелёная зона', pill: 'pill-green', riskClass: 'risk-green', order: 3 },
+    unknown: { label: 'Нет оценки', pill: 'pill-muted', riskClass: '', order: 4 }
+  };
+  const z = zoneMap[zone] || zoneMap.unknown;
 
-  // Fallback fact/demo mode
-  const base = {
-    rank: null,
-    explanation: '',
-    topFactors: [],
-    threshold: null,
-    redThreshold: null,
+  return {
+    riskPct: pct,
+    zone,
+    statusLabel: z.label,
+    pillClass: z.pill,
+    riskClass: z.riskClass,
+    zoneOrder: z.order,
+    rank: p ? p.rank : null,
+    explanation: p ? p.explanation : '',
+    topFactors: p ? (p.topFactors || []) : [],
+    recommendation: (p && p.recommendation) || RECOMMENDATIONS[zone] || RECOMMENDATIONS.unknown,
+    threshold: p ? p.threshold : null,
+    redThreshold: p ? p.redThreshold : null,
     displayRate,
     isRatePredicted,
-    predP10: p?.predP10 ?? null,
-    predP90: p?.predP90 ?? null,
-    predictionRegime: p?.predictionRegime ?? '',
-    rateExplanation: p?.rateExplanation ?? '',
-    isModel: false
-  };
-
-  if (row.corrosion === 1) {
-    return {
-      ...base,
-      riskPct: Math.min(98, Math.max(65, Math.round((row.rate || 4) * 7 + 65))),
-      zone: 'red',
-      statusLabel: 'Коррозия выявлена',
-      pillClass: 'pill-red',
-      riskClass: 'risk-red',
-      zoneOrder: 1,
-      recommendation: RECOMMENDATIONS.red
-    };
-  }
-  if (row.corrosion === 0) {
-    return {
-      ...base,
-      riskPct: Math.max(4, Math.round((row.rate || 0) * 4 + 7)),
-      zone: 'green',
-      statusLabel: 'Не зафиксирована',
-      pillClass: 'pill-green',
-      riskClass: 'risk-green',
-      zoneOrder: 3,
-      recommendation: RECOMMENDATIONS.green
-    };
-  }
-  return {
-    ...base,
-    riskPct: null,
-    zone: 'unknown',
-    statusLabel: 'Нет данных',
-    pillClass: 'pill-muted',
-    riskClass: '',
-    zoneOrder: 4,
-    recommendation: RECOMMENDATIONS.unknown
+    predP10: p ? p.predP10 : null,
+    predP90: p ? p.predP90 : null,
+    predictionRegime: p ? p.predictionRegime : '',
+    rateExplanation: p ? p.rateExplanation : ''
   };
 }
 
-function mergePredictions() {
-  let matchedCls = 0;
-  let matchedReg = 0;
-  state.rows.forEach(row => {
-    const pred = state.predictions.get(row.well) || null;
-    row.prediction = pred;
-    if (pred && pred.prob !== null) matchedCls += 1;
-    if (pred && pred.predRate !== null) matchedReg += 1;
-  });
-  state.mode = matchedCls > 0 ? 'model' : 'fact';
-  state.hasRegression = matchedReg > 0;
-}
-
-function applyManualPredictions(records, sourceName) {
-  const next = new Map(state.predictions);
-  records.map(normalizePrediction).filter(Boolean).forEach(p => {
-    const prev = next.get(p.well);
-    if (prev) {
-      next.set(p.well, {
-        ...prev,
-        ...Object.fromEntries(Object.entries(p).filter(([, v]) => v !== null && v !== '' && !(Array.isArray(v) && !v.length)))
-      });
-    } else {
-      next.set(p.well, p);
-    }
-  });
-  state.predictions = next;
-  state.predictionSource = sourceName;
-  state.elapsedMs = null;
-  mergePredictions();
-  state.page = 1;
-  renderAll();
-}
-
-/* ---------- Server Communication ---------- */
+/* ---------- Server Communication (ML Only) ---------- */
 
 async function checkServerHealth() {
   const base = getApiBase();
@@ -421,8 +241,6 @@ async function uploadFileToServer(file) {
 
     const preds = Array.isArray(payload.predictions) ? payload.predictions : [];
     state.fileName = file.name;
-    state.predictionSource = `FastAPI (${base})`;
-    state.mode = 'model';
     state.hasRegression = Boolean(payload.reg_model_loaded);
     state.elapsedMs = payload.elapsed_ms ?? null;
     state.threshold = payload.threshold ?? null;
@@ -454,36 +272,6 @@ async function uploadFileToServer(file) {
   }
 }
 
-async function loadFileLocally(file) {
-  let headers = [];
-  let rawRows = [];
-  if (file.name.toLowerCase().endsWith('.csv')) {
-    const parsed = parseCSV(await file.text());
-    headers = parsed.headers;
-    rawRows = parsed.rows;
-  } else {
-    if (typeof XLSX === 'undefined') throw new Error('Библиотека SheetJS (XLSX) не загружена');
-    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
-    const sheet = wb.Sheets[wb.SheetNames[0]];
-    rawRows = XLSX.utils.sheet_to_json(sheet, { defval: '' });
-    headers = rawRows.length ? Object.keys(rawRows[0]) : [];
-  }
-
-  const valErr = validateTableHeaders(headers);
-  if (valErr) throw new Error(valErr);
-  showValidationBanner(null, '');
-  state.fileName = file.name;
-  state.elapsedMs = null;
-  state.rows = rawRows
-    .map((r, i) => parseLocalRow(r, headers, i))
-    .filter(r => r.well !== '—' || r.field !== '—');
-  state.page = 1;
-
-  populateFieldFilter();
-  mergePredictions();
-  renderAll();
-}
-
 /* ---------- Rendering ---------- */
 
 function populateFieldFilter() {
@@ -494,7 +282,6 @@ function populateFieldFilter() {
 }
 
 function renderStatus() {
-  const isModel = state.mode === 'model';
   const srv = state.server;
 
   if (srv.online && srv.modelLoaded) {
@@ -507,32 +294,26 @@ function renderStatus() {
       : 'FastAPI готов к расчёту.';
     $('modelStatusDesc').textContent = srv.regModelLoaded
       ? `${thrText} · Регрессия скорости подключена.`
-      : `${thrText} · Регрессия не загружена.`;
+      : `${thrText} · Регрессия скорости не загружена.`;
   } else if (srv.online && !srv.modelLoaded) {
-    $('modelStatusDot').className = 'dot dot-warn';
-    $('modelStatusTitle').textContent = 'Сервер без модели';
-    $('modelStatusDesc').textContent = srv.error || 'Положите model.joblib в artifacts/model.joblib.';
+    $('modelStatusDot').className = 'dot dot-red';
+    $('modelStatusTitle').textContent = 'Модель не загружена';
+    $('modelStatusDesc').textContent = srv.error || 'Поместите model.joblib в artifacts/model.joblib.';
   } else {
-    $('modelStatusDot').className = `dot ${isModel ? 'dot-green' : 'dot-warn'}`;
-    $('modelStatusTitle').textContent = isModel ? 'Прогнозы из файла' : 'Офлайн-режим (без API)';
-    $('modelStatusDesc').textContent = isModel
-      ? `Источник: ${state.predictionSource}`
-      : 'Запустите start_demo.bat для авторасчёта или загрузите CSV/JSON прогнозов.';
+    $('modelStatusDot').className = 'dot dot-red';
+    $('modelStatusTitle').textContent = 'Нет связи с сервером';
+    $('modelStatusDesc').textContent = 'Запустите start_demo.bat для подключения к ML-модели.';
   }
 
   const badge = $('modeBadge');
-  badge.textContent = isModel
-    ? (state.hasRegression ? 'ML_NKT: риск + скорость' : 'Прогноз ML_NKT')
-    : 'Факт / Демо';
-  badge.className = `badge ${isModel ? 'badge-model' : ''}`;
+  badge.textContent = state.hasRegression ? 'ML_NKT: риск + скорость' : 'Модель ML_NKT';
+  badge.className = 'badge badge-model';
 
-  $('donutSub').textContent = isModel
-    ? `По зонам риска модели (${state.predictionSource})`
-    : 'По фактическому столбцу коррозии из файла';
+  $('donutSub').textContent = 'По зонам риска модели ML_NKT';
 
-  $('tableNotice').textContent = isModel
-    ? `Расчёт модели${state.elapsedMs ? ` за ${state.elapsedMs} мс` : ''}. Кликните по строке для карточки скважины и рекомендаций.`
-    : 'Офлайн-режим: риск показан демонстрационно. Кликните по строке для подробностей.';
+  $('tableNotice').textContent = state.elapsedMs
+    ? `Расчёт модели выполнен за ${state.elapsedMs} мс. Кликните по строке для карточки скважины и рекомендаций.`
+    : 'Кликните по строке для открытия карточки скважины и рекомендаций.';
 
   $('fileMeta').textContent = state.fileName
     ? `${state.fileName} · ${state.rows.length} скважин${state.elapsedMs ? ` · расчёт ${state.elapsedMs} мс` : ''}`
@@ -559,25 +340,24 @@ function renderKPIsAndDonut() {
   });
 
   const avgRate = rates.length ? (rates.reduce((a, b) => a + b, 0) / rates.length) : null;
-  const isModel = state.mode === 'model';
 
   $('kpiTotal').textContent = total || '—';
-  $('kpiSourceBadge').textContent = total ? (isModel ? 'Оценено моделью' : 'Фактические данные') : 'Ожидание файла';
+  $('kpiSourceBadge').textContent = total ? 'Оценено моделью ML' : 'Ожидание файла';
 
-  $('kpiHighLabel').textContent = isModel ? 'Красная зона (высокий риск)' : 'Коррозия зафиксирована';
+  $('kpiHighLabel').textContent = 'Красная зона (высокий риск)';
   $('kpiHigh').textContent = total ? red : '—';
   $('kpiHighShare').textContent = total ? `${Math.round((red / total) * 100)}% от фонда` : 'Нет данных';
 
   $('kpiMedium').textContent = total ? yellow : '—';
-  $('kpiMediumSub').textContent = isModel ? `${Math.round((yellow / (total || 1)) * 100)}% от фонда` : 'Появится с моделью';
+  $('kpiMediumSub').textContent = total ? `${Math.round((yellow / total) * 100)}% от фонда` : 'Нет данных';
 
   $('kpiRateLabel').textContent = 'Скорость коррозии (ML)';
   $('kpiAvgRate').textContent = (state.hasRegression && avgRate !== null) ? avgRate.toFixed(2) : '—';
   $('kpiRateSub').textContent = state.hasRegression ? 'ср. прогноз, мм/год' : 'Модель регрессии не активна';
 
   $('donutTotal').textContent = total || '—';
-  $('legRedName').textContent = isModel ? 'Красная зона' : 'Коррозия выявлена';
-  $('legGreenName').textContent = isModel ? 'Зелёная зона' : 'Не зафиксирована';
+  $('legRedName').textContent = 'Красная зона';
+  $('legGreenName').textContent = 'Зелёная зона';
   $('legRedVal').textContent = total ? red : '—';
   $('legYellowVal').textContent = total ? yellow : '—';
   $('legGreenVal').textContent = total ? green : '—';
@@ -719,7 +499,7 @@ function renderTable() {
     $('tableBody').innerHTML = `
       <tr>
         <td colspan="8" class="empty-cell">
-          ${state.rows.length ? 'По заданным фильтрам ничего не найдено' : 'Загрузите сырой <b>Данные.xlsx</b> или <b>.csv</b> для анализа и расчёта рисков'}
+          ${state.rows.length ? 'По заданным фильтрам ничего не найдено' : 'Загрузите файл <b>.xlsx</b> или <b>.csv</b> для расчёта рисков моделью ML_NKT'}
         </td>
       </tr>
     `;
@@ -787,7 +567,7 @@ function renderFactorChipsHtml(factors, rawExplanation) {
       return `<span class="factor-chip ${cls}">${escapeHtml(f.feature)}${valStr}</span>`;
     }).join('')}</div>`;
   }
-  return `<p>${escapeHtml(rawExplanation || 'Объяснение факторов появится после расчёта моделью ML_NKT.')}</p>`;
+  return `<p>${escapeHtml(rawExplanation || '—')}</p>`;
 }
 
 function openWellModal(rowIndex) {
@@ -798,7 +578,7 @@ function openWellModal(rowIndex) {
   const predRateBlock = m.isRatePredicted
     ? `${m.displayRate.toFixed(2)} мм/год` +
       (m.predP10 !== null && m.predP90 !== null ? ` (${m.predP10.toFixed(2)}–${m.predP90.toFixed(2)})` : '')
-    : 'не рассчитан';
+    : '—';
 
   const rateExplHtml = m.rateExplanation
     ? `<div class="rec-box"><span>Пояснение модели скорости (${escapeHtml(m.predictionRegime || 'regression')})</span><p style="margin:0;font-size:12px">${escapeHtml(m.rateExplanation)}</p></div>`
@@ -816,7 +596,7 @@ function openWellModal(rowIndex) {
         <strong><span class="pill ${m.pillClass}">${m.statusLabel}</span></strong>
       </div>
       <div class="detail-item">
-        <span>Риск коррозии ${m.isModel ? '(модель)' : '(демо)'}</span>
+        <span>Риск коррозии (ML)</span>
         <strong class="mono ${m.riskClass}">${m.riskPct !== null ? m.riskPct + '%' : '—'}</strong>
       </div>
       <div class="detail-item">
@@ -828,8 +608,8 @@ function openWellModal(rowIndex) {
         <strong class="mono">${predRateBlock}</strong>
       </div>
       <div class="detail-item">
-        <span>Факт. скорость / Глубина</span>
-        <strong class="mono">${row.rate !== null ? row.rate.toFixed(2) + ' мм/год' : 'н/д'} · ${row.depth !== null ? row.depth.toLocaleString('ru-RU') + ' м' : '—'}</strong>
+        <span>Глубина скважины</span>
+        <strong class="mono">${row.depth !== null ? row.depth.toLocaleString('ru-RU') + ' м' : '—'}</strong>
       </div>
     </div>
     <div class="detail-explanation">
@@ -881,12 +661,14 @@ $('fileInput').addEventListener('change', async e => {
   const file = e.target.files[0];
   if (!file) return;
   try {
-    await checkServerHealth();
-    if (state.server.online && state.server.modelLoaded) {
-      await uploadFileToServer(file);
-    } else {
-      await loadFileLocally(file);
+    const srv = await checkServerHealth();
+    if (!srv.online) {
+      throw new Error('Нет связи с локальным сервером FastAPI. Запустите start_demo.bat и повторите загрузку.');
     }
+    if (!srv.modelLoaded) {
+      throw new Error(srv.error || 'Модель классификации не загружена. Поместите model.joblib в artifacts/model.joblib и нажмите «Перезагрузить».');
+    }
+    await uploadFileToServer(file);
   } catch (err) {
     showValidationBanner('error', err.message);
   }
@@ -928,7 +710,7 @@ $('exportBtn').addEventListener('click', () => {
   const header = [
     'Приоритет', 'Скважина', 'Риск, %', 'Зона / Статус',
     'Прогноз скорости, мм/год', 'p10, мм/год', 'p90, мм/год',
-    'Факт. скорость, мм/год', 'Месторождение', 'Глубина, м', 'Факторы', 'Рекомендация'
+    'Месторождение', 'Глубина, м', 'Факторы', 'Рекомендация'
   ];
   const body = rows.map(row => {
     const m = getRowMetrics(row);
@@ -940,7 +722,6 @@ $('exportBtn').addEventListener('click', () => {
       m.isRatePredicted ? m.displayRate.toFixed(2) : '',
       m.predP10 !== null ? m.predP10.toFixed(2) : '',
       m.predP90 !== null ? m.predP90.toFixed(2) : '',
-      row.rate ?? '',
       row.field,
       row.depth ?? '',
       m.explanation,

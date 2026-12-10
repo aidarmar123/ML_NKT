@@ -8,7 +8,6 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css" />
-  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -79,19 +78,19 @@
             <span class="kpi-sub" id="kpiSourceBadge">Ожидание файла</span>
           </article>
           <article class="kpi-card kpi-danger">
-            <span class="kpi-label" id="kpiHighLabel">Красная зона / Коррозия</span>
+            <span class="kpi-label" id="kpiHighLabel">Красная зона (высокий риск)</span>
             <strong class="kpi-value mono" id="kpiHigh">—</strong>
             <span class="kpi-sub" id="kpiHighShare">Нет данных</span>
           </article>
           <article class="kpi-card kpi-warn">
             <span class="kpi-label">Жёлтая зона (внимание)</span>
             <strong class="kpi-value mono" id="kpiMedium">—</strong>
-            <span class="kpi-sub" id="kpiMediumSub">Доступно с моделью</span>
+            <span class="kpi-sub" id="kpiMediumSub">Нет данных</span>
           </article>
           <article class="kpi-card">
-            <span class="kpi-label" id="kpiRateLabel">Скорость коррозии</span>
+            <span class="kpi-label" id="kpiRateLabel">Скорость коррозии (ML)</span>
             <strong class="kpi-value mono" id="kpiAvgRate">—</strong>
-            <span class="kpi-sub" id="kpiRateSub">ср., мм/год (факт)</span>
+            <span class="kpi-sub" id="kpiRateSub">ср. прогноз, мм/год</span>
           </article>
         </div>
 
@@ -100,9 +99,9 @@
             <div class="card-head">
               <div>
                 <h2>Распределение по зонам</h2>
-                <span class="card-sub" id="donutSub">По фактическим данным файла</span>
+                <span class="card-sub" id="donutSub">По зонам риска модели ML_NKT</span>
               </div>
-              <span class="badge" id="modeBadge">Факт / Демо</span>
+              <span class="badge badge-model" id="modeBadge">Модель ML_NKT</span>
             </div>
             <div class="donut-layout">
               <div class="donut-chart" id="donutChart">
@@ -159,9 +158,9 @@
               <input type="text" class="input" id="searchInput" placeholder="Поиск: скважина или месторождение..." />
               <select class="select" id="zoneFilter">
                 <option value="all">Все статусы / зоны</option>
-                <option value="red">Красная зона / Коррозия</option>
+                <option value="red">Красная зона</option>
                 <option value="yellow">Жёлтая зона (внимание)</option>
-                <option value="green">Зелёная / Не зафиксирована</option>
+                <option value="green">Зелёная зона</option>
                 <option value="unknown">Нет данных</option>
               </select>
               <select class="select" id="fieldFilter">
@@ -195,7 +194,7 @@
           </div>
 
           <div class="table-footer">
-            <span id="tableNotice">При запущенном сервере файл автоматически отправляется в модель ML_NKT.</span>
+            <span id="tableNotice">Кликните по строке для открытия карточки скважины и рекомендаций.</span>
             <div class="pagination" id="pagination"></div>
           </div>
         </div>
