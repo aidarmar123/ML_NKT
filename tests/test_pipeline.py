@@ -12,6 +12,7 @@ import pytest
 
 from scripts.prepare_classification import CATEGORIES, FEATURES, PARTS, TARGET, WELL
 from src.data import (
+    CO2_MOL,
     ESP_MODE,
     FORBIDDEN_COLUMNS,
     NUMERIC_FEATURES,
@@ -22,7 +23,8 @@ from src.data import (
     load_splits_meta,
 )
 from src.evaluate import positive_proba
-from src.features import F1_FEATURE_NAMES, FeatureBuilder, apply_rounding_audit_transform
+from src.features import F1_FEATURE_NAMES, F1_THERMO_CORE, FeatureBuilder, apply_rounding_audit_transform
+from src.thermo import ionic_strength_and_cbe
 from src.models import (
     PlattCalibratedModel,
     SoftVotingEnsemble,
@@ -60,6 +62,7 @@ def fitted_mvp_models(train_val_data):
         "catboost_mono_f1": make_catboost(f1_features=F1_FEATURE_NAMES, depth=3, iterations=120, learning_rate=0.05, l2_leaf_reg=5.0, use_monotone=True, n_seeds=1, random_seed=42),
         "rf_f0": make_rf(f1_features=None, n_estimators=100, max_depth=8, min_samples_leaf=3, random_seed=42),
         "xgboost_f0": make_xgboost(f1_features=None, n_estimators=100, max_depth=3, learning_rate=0.05, use_monotone=True, random_seed=42),
+        "xgboost_thermo_f1": make_xgboost(f1_features=F1_THERMO_CORE, n_estimators=100, max_depth=3, learning_rate=0.05, use_monotone=True, monotone_mode="thermo", random_seed=42),
         "tabpfn_f0": make_tabpfn(f1_features=None, n_estimators=2, device="cpu", random_seed=42),
     }
     for est in models.values():
@@ -273,3 +276,33 @@ def test_pco2_boundary_conditions(train_val_data):
     assert np.isnan(out.loc[0, "pco2_wh"])
     assert np.isnan(out.loc[0, "pco2_res"])
     assert np.isfinite(out.loc[1, "pco2_wh"]) and out.loc[1, "pco2_wh"] > 0.0
+
+
+def test_thermo_features_and_monotone_co2_direction(train_val_data, fitted_mvp_models):
+    """Tier 1 v4: brine thermo features handle missing P_RES cleanly and thermo-monotone XGB respects CO2 >= 0."""
+    X_tr, y_tr, _, X_va, _, _ = train_val_data
+    fb = FeatureBuilder(f1_features=F1_THERMO_CORE).fit(X_tr, y_tr)
+    X_edge = X_va.iloc[:2].copy().reset_index(drop=True)
+    X_edge.loc[0, P_RES] = np.nan
+    out = fb.transform(X_edge)
+    assert np.isnan(out.loc[0, "f_co2_res"]) and np.isnan(out.loc[0, "ph_in_situ_res"])
+    assert np.isfinite(out.loc[1, "f_co2_res"]) and np.isfinite(out.loc[1, "ph_in_situ_res"])
+    assert np.isfinite(out.loc[1, "cr_mech_log10"])
+
+    # Increasing CO2_MOL with all else equal must not reduce predicted probability in thermo-monotone XGBoost.
+    est = fitted_mvp_models["xgboost_thermo_f1"]
+    X_lo = X_va.iloc[:10].copy().reset_index(drop=True)
+    X_hi = X_lo.copy()
+    X_lo[CO2_MOL] = 0.2
+    X_hi[CO2_MOL] = 4.0
+    p_lo = positive_proba(est, X_lo)
+    p_hi = positive_proba(est, X_hi)
+    assert np.all(p_hi >= p_lo - 1e-6), f"Monotone violation: max drop={float(np.min(p_hi - p_lo))}"
+
+    # Charge-balanced 1 mol/L NaCl brine: I == 1.0 mol/L, CBE == 0.0
+    I_val, cbe_val = ionic_strength_and_cbe(
+        np.array([0.0]), np.array([0.0]), np.array([23000.0]),
+        np.array([35453.0]), np.array([0.0]), np.array([0.0]), np.array([0.0]),
+    )
+    assert abs(float(I_val[0]) - 1.0) < 1e-4
+    assert abs(float(cbe_val[0])) < 1e-6

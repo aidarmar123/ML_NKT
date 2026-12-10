@@ -12,6 +12,7 @@ from scipy.stats import trim_mean
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import ExtraTreesRegressor, RandomForestRegressor
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import HuberRegressor, QuantileRegressor, Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -20,9 +21,13 @@ from sklearn.svm import SVR
 from src.regression.data import (
     DO,
     FIELD,
+    FLOW,
     MISSING_CATEGORY,
     PLAST,
+    PUMP_DEPTH,
     REG_CATS,
+    TEMP,
+    WC,
     assert_no_forbidden_regression_columns,
 )
 from src.regression.features import (
@@ -453,8 +458,123 @@ class HybridEBEnvRegressor(BaseEstimator, RegressorMixin):
         return y_pred
 
 
+class RegimeGatedHybridRegressor(BaseEstimator, RegressorMixin):
+    """Regime-gated geometric blend of HierarchicalEB and Track A physics ensemble.
+
+    Decays hierarchy weight smoothly as a well departs from the field/formation physical regime
+    cloud (log1p(Q_liq), T_res, H_pump, WC), preventing blind fallback on unseen formations.
+    """
+
+    def __init__(
+        self,
+        eb_estimator: HierarchicalEBRegressor,
+        env_estimator: Any,
+        w_known_plast: float = 0.95,
+        w_unseen_plast: float = 0.70,
+        w_unseen_field: float = 0.15,
+        tau_regime: float = 1.25,
+        hetero_beta: float = 0.20,
+        hetero_gamma: float = 0.60,
+    ):
+        self.eb_estimator = eb_estimator
+        self.env_estimator = env_estimator
+        self.w_known_plast = float(w_known_plast)
+        self.w_unseen_plast = float(w_unseen_plast)
+        self.w_unseen_field = float(w_unseen_field)
+        self.tau_regime = float(tau_regime)
+        self.hetero_beta = float(hetero_beta)
+        self.hetero_gamma = float(hetero_gamma)
+
+    @staticmethod
+    def _raw_regime_matrix(X: pd.DataFrame) -> np.ndarray:
+        q = np.log1p(np.maximum(pd.to_numeric(X[FLOW], errors="coerce").to_numpy(dtype=float), 0.0))
+        t = pd.to_numeric(X[TEMP], errors="coerce").to_numpy(dtype=float)
+        h = pd.to_numeric(X[PUMP_DEPTH], errors="coerce").to_numpy(dtype=float)
+        wc = pd.to_numeric(X[WC], errors="coerce").to_numpy(dtype=float)
+        return np.column_stack([q, t, h, wc])
+
+    def _clean_key(self, series: pd.Series) -> np.ndarray:
+        return series.where(series.notna(), MISSING_CATEGORY).astype(str).str.strip().to_numpy()
+
+    def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray):
+        assert_no_forbidden_regression_columns(X, allow_hierarchy=True)
+        self.eb_ = copy.deepcopy(self.eb_estimator).fit(X, y)
+        self.env_ = copy.deepcopy(self.env_estimator).fit(X, y)
+
+        raw_r = self._raw_regime_matrix(X)
+        self.reg_imp_ = SimpleImputer(strategy="median").fit(raw_r)
+        self.reg_sc_ = StandardScaler().fit(self.reg_imp_.transform(raw_r))
+        R = self.reg_sc_.transform(self.reg_imp_.transform(raw_r))
+
+        fields = self._clean_key(X[FIELD])
+        plasts = self._clean_key(X[PLAST]) if PLAST in X.columns else np.full(len(X), MISSING_CATEGORY)
+        self.field_center_: dict[str, np.ndarray] = {}
+        self.plast_center_: dict[tuple[str, str], np.ndarray] = {}
+        for f in np.unique(fields):
+            f_mask = fields == f
+            self.field_center_[str(f)] = np.median(R[f_mask], axis=0)
+            for pl in np.unique(plasts[f_mask]):
+                self.plast_center_[(str(f), str(pl))] = np.median(R[f_mask & (plasts == pl)], axis=0)
+        return self
+
+    def _weights_and_diagnostics(self, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        R = self.reg_sc_.transform(self.reg_imp_.transform(self._raw_regime_matrix(X)))
+        fields = self._clean_key(X[FIELD])
+        plasts = self._clean_key(X[PLAST]) if PLAST in X.columns else np.full(len(X), MISSING_CATEGORY)
+        dos = self._clean_key(X[DO])
+
+        w = np.empty(len(X), dtype=float)
+        dists = np.empty(len(X), dtype=float)
+        ns = np.empty(len(X), dtype=float)
+        dim_norm = float(np.sqrt(R.shape[1]))
+        tau = max(self.tau_regime, 0.1)
+
+        for i in range(len(X)):
+            f, pl, d = str(fields[i]), str(plasts[i]), str(dos[i])
+            if (f, pl) in self.plast_center_:
+                dist = float(np.linalg.norm(R[i] - self.plast_center_[(f, pl)]) / dim_norm)
+                dists[i] = dist
+                ns[i] = float(self.eb_.plast_n_.get((f, pl), 1))
+                w[i] = self.w_known_plast * float(np.exp(-0.5 * (dist / tau) ** 2))
+            elif f in self.field_center_:
+                dist = float(np.linalg.norm(R[i] - self.field_center_[f]) / dim_norm)
+                dists[i] = dist
+                ns[i] = float(self.eb_.field_n_.get(f, 1))
+                w[i] = self.w_unseen_plast * float(np.exp(-0.5 * (dist / tau) ** 2))
+            else:
+                dists[i] = 2.5
+                ns[i] = 0.0
+                w[i] = self.w_unseen_field if d in self.eb_.do_z_ else 0.0
+        return w, dists, ns
+
+    def uncertainty_scale(self, X: pd.DataFrame) -> np.ndarray:
+        _, dists, ns = self._weights_and_diagnostics(X)
+        d2 = np.minimum(dists ** 2, 9.0)
+        return np.sqrt(1.0 + self.hetero_beta * d2 + self.hetero_gamma / (ns + 1.0))
+
+    def predict_with_details(self, X: pd.DataFrame) -> tuple[np.ndarray, list[str], list[str]]:
+        assert_no_forbidden_regression_columns(X, allow_hierarchy=True)
+        p_eb, regimes, eb_exps = self.eb_.predict_with_details(X)
+        p_env = np.maximum(np.asarray(self.env_.predict(X), dtype=float), 0.1)
+        w, dists, _ = self._weights_and_diagnostics(X)
+        y_pred = np.clip(
+            np.exp(w * np.log(np.maximum(p_eb, 0.1)) + (1.0 - w) * np.log(p_env)),
+            0.1,
+            150.0,
+        )
+        explanations = [
+            f"{exp} (вес EB={wi:.0%}, d_реж={di:.2f}); среда={pe:.2f}"
+            for exp, wi, di, pe in zip(eb_exps, w, dists, p_env)
+        ]
+        return y_pred, regimes, explanations
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        y_pred, _, _ = self.predict_with_details(X)
+        return y_pred
+
+
 class IntervalRegressor(BaseEstimator, RegressorMixin):
-    """Wrap a fitted regressor with multiplicative [P10, P90] intervals calibrated on train OOF log-residuals."""
+    """Wrap a fitted regressor with multiplicative (optionally heteroscedastic) [P10, P90] intervals."""
 
     def __init__(
         self,
@@ -462,11 +582,13 @@ class IntervalRegressor(BaseEstimator, RegressorMixin):
         log_q_lo: float,
         log_q_hi: float,
         track: str = "B",
+        use_heteroscedastic: bool = False,
     ):
         self.base_estimator = base_estimator
         self.log_q_lo = float(min(log_q_lo, 0.0))
         self.log_q_hi = float(max(log_q_hi, 0.0))
         self.track = track
+        self.use_heteroscedastic = bool(use_heteroscedastic)
 
     @classmethod
     def fit_from_oof(
@@ -476,20 +598,43 @@ class IntervalRegressor(BaseEstimator, RegressorMixin):
         oof_pred: np.ndarray,
         alpha: float = 0.20,
         track: str = "B",
+        oof_scales: np.ndarray | None = None,
     ) -> "IntervalRegressor":
         yv = np.asarray(y_train, dtype=float)
         pv = np.maximum(np.asarray(oof_pred, dtype=float), 1e-6)
         log_res = np.log(yv) - np.log(pv)
+        use_hetero = (
+            oof_scales is not None
+            and hasattr(fitted_base, "uncertainty_scale")
+            and len(oof_scales) == len(yv)
+            and np.all(np.isfinite(oof_scales))
+            and np.all(oof_scales > 0.0)
+        )
+        if use_hetero:
+            log_res = log_res / np.asarray(oof_scales, dtype=float)
         q_lo, q_hi = np.quantile(log_res, [alpha / 2.0, 1.0 - alpha / 2.0])
-        return cls(base_estimator=fitted_base, log_q_lo=float(q_lo), log_q_hi=float(q_hi), track=track)
+        return cls(
+            base_estimator=fitted_base,
+            log_q_lo=float(q_lo),
+            log_q_hi=float(q_hi),
+            track=track,
+            use_heteroscedastic=use_hetero,
+        )
+
+    def _scales(self, X: pd.DataFrame) -> np.ndarray:
+        if self.use_heteroscedastic and hasattr(self.base_estimator, "uncertainty_scale"):
+            s = np.asarray(self.base_estimator.uncertainty_scale(X), dtype=float)
+            return np.clip(np.where(np.isfinite(s), s, 1.0), 0.5, 3.0)
+        return np.ones(len(X), dtype=float)
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
         return np.asarray(self.base_estimator.predict(X), dtype=float)
 
     def predict_interval(self, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         y_pred = self.predict(X)
-        p10 = np.maximum(y_pred * np.exp(self.log_q_lo), 1e-3)
-        p90 = np.maximum(y_pred * np.exp(self.log_q_hi), y_pred)
+        s = self._scales(X)
+        p10 = np.maximum(y_pred * np.exp(self.log_q_lo * s), 1e-3)
+        p90 = np.maximum(y_pred * np.exp(self.log_q_hi * s), y_pred)
         return y_pred, np.minimum(p10, y_pred), p90
 
     def predict_with_details(self, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], list[str]]:
@@ -499,8 +644,9 @@ class IntervalRegressor(BaseEstimator, RegressorMixin):
             y_pred = self.predict(X)
             regimes = ["env_only"] * len(X)
             explanations = [f"прогноз по среде={v:.2f} мм/год" for v in y_pred]
-        p10 = np.minimum(np.maximum(y_pred * np.exp(self.log_q_lo), 1e-3), y_pred)
-        p90 = np.maximum(y_pred * np.exp(self.log_q_hi), y_pred)
+        s = self._scales(X)
+        p10 = np.minimum(np.maximum(y_pred * np.exp(self.log_q_lo * s), 1e-3), y_pred)
+        p90 = np.maximum(y_pred * np.exp(self.log_q_hi * s), y_pred)
         return y_pred, p10, p90, regimes, explanations
 
 
@@ -706,7 +852,7 @@ def make_track_a_ensemble(
     blend_mode: str = "arith",
     random_seed: int = 42,
 ) -> TrackAEnsembleRegressor:
-    if feature_set == "R_top7" and target_transform == "log":
+    if feature_set in ("R_top7", "R_top7_hydro", "R_top7_phys") and target_transform == "log":
         members: list[tuple[str, Any, float]] = [
             (
                 "et",
@@ -849,6 +995,41 @@ def make_hybrid_reg(
     return HybridEBEnvRegressor(eb_estimator=eb, env_estimator=env, w_eb=w_eb, blend_mode=blend_mode)
 
 
+def make_regime_gated_reg(
+    eb_params: dict[str, Any],
+    env_feature_set: str = "R_top7_hydro",
+    env_train_cap: float | None = 25.0,
+    env_include_ridge: bool = False,
+    env_target_transform: str = "log",
+    w_known_plast: float = 0.95,
+    w_unseen_plast: float = 0.70,
+    w_unseen_field: float = 0.15,
+    tau_regime: float = 1.25,
+    hetero_beta: float = 0.20,
+    hetero_gamma: float = 0.60,
+    random_seed: int = 42,
+) -> RegimeGatedHybridRegressor:
+    eb = make_hierarchical_eb(**eb_params)
+    env = make_track_a_ensemble(
+        feature_set=env_feature_set,
+        train_cap=env_train_cap,
+        include_ridge=env_include_ridge,
+        target_transform=env_target_transform,
+        blend_mode="geom",
+        random_seed=random_seed,
+    )
+    return RegimeGatedHybridRegressor(
+        eb_estimator=eb,
+        env_estimator=env,
+        w_known_plast=w_known_plast,
+        w_unseen_plast=w_unseen_plast,
+        w_unseen_field=w_unseen_field,
+        tau_regime=tau_regime,
+        hetero_beta=hetero_beta,
+        hetero_gamma=hetero_gamma,
+    )
+
+
 def build_reg_model_from_spec(
     family: str,
     params: dict[str, Any],
@@ -898,4 +1079,6 @@ def build_reg_model_from_spec(
         return make_hierarchical_eb(**params)
     if family == "hybrid_eb_env":
         return make_hybrid_reg(random_seed=random_seed, **params)
+    if family == "regime_gated":
+        return make_regime_gated_reg(random_seed=random_seed, **params)
     raise ValueError(f"Unknown regression family: {family}")

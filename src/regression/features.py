@@ -38,6 +38,14 @@ from src.regression.data import (
     WELL_DEPTH,
     assert_no_forbidden_regression_columns,
 )
+from src.thermo import (
+    ATM_TO_BAR,
+    ionic_strength_and_cbe,
+    mechanistic_co2_rate,
+    norsok_co2_fugacity,
+    oddo_tomson_ph_and_si,
+    ramey_wellhead_temp,
+)
 
 R1_EXT_BASE: tuple[str, ...] = (*REG_CORE_8, MG, NA_K, CO2_MOL, P_WH, P_RES)
 R1_EXT_DERIVED: tuple[str, ...] = ("pco2_wh", "pco2_res")
@@ -71,10 +79,14 @@ R_TOP7_FEATURES: tuple[str, ...] = (
     PH,
     CL,
 )
-ALL_DERIVED: frozenset[str] = frozenset((*R1_EXT_DERIVED, *R_COMPACT_DERIVED))
+# Tier 1 v4 hydrodynamic & mechanistic Track A sets (strictly zero diameter/wall/NNO leakage).
+R_TIER1_DERIVED: tuple[str, ...] = ("water_flow", "t_wh_ramey", "cr_norsok_log10")
+R_TOP7_HYDRO_FEATURES: tuple[str, ...] = (*R_TOP7_FEATURES, "water_flow")
+R_TOP7_PHYS_FEATURES: tuple[str, ...] = (*R_TOP7_FEATURES, "water_flow", "t_wh_ramey", "cr_norsok_log10")
+ALL_DERIVED: frozenset[str] = frozenset((*R1_EXT_DERIVED, *R_COMPACT_DERIVED, *R_TIER1_DERIVED))
 
 LOG1P_REG_FEATURES: frozenset[str] = frozenset(
-    (FLOW, CO2, CL, HCO3, CA, MG, NA_K, SO4, CO3, P_WH, P_RES, CO2_MOL, "pco2_wh", "pco2_res")
+    (FLOW, "water_flow", CO2, CL, HCO3, CA, MG, NA_K, SO4, CO3, P_WH, P_RES, CO2_MOL, "pco2_wh", "pco2_res")
 )
 
 
@@ -95,6 +107,10 @@ def resolve_feature_set(feature_set: str | tuple[str, ...]) -> tuple[str, ...]:
         return R_COMPACT_FEATURES
     if feature_set == "R_top7":
         return R_TOP7_FEATURES
+    if feature_set == "R_top7_hydro":
+        return R_TOP7_HYDRO_FEATURES
+    if feature_set == "R_top7_phys":
+        return R_TOP7_PHYS_FEATURES
     raise ValueError(f"Unknown regression feature set: {feature_set}")
 
 
@@ -128,6 +144,12 @@ class RegressionFeatureBuilder(BaseEstimator, TransformerMixin):
             needed |= {P_WH, P_RES}
         if "dwm_log10_cr" in cols:
             needed |= {TEMP, P_RES, CO2_MOL}
+        if "water_flow" in cols:
+            needed |= {FLOW, WC}
+        if "t_wh_ramey" in cols:
+            needed |= {TEMP, PUMP_DEPTH, FLOW}
+        if "cr_norsok_log10" in cols:
+            needed |= {TEMP, P_RES, WELL_DEPTH, CO2_MOL, FLOW, CA, MG, NA_K, CL, SO4, HCO3, CO3}
         missing = sorted(needed - set(X.columns))
         if missing:
             raise ValueError(f"Missing required features for {self.feature_set}: {missing}")
@@ -151,10 +173,48 @@ class RegressionFeatureBuilder(BaseEstimator, TransformerMixin):
                 out[col] = (p_res - p_wh).where(p_res.notna() & p_wh.gt(0.1)).astype(float)
             elif col == "dwm_log10_cr":
                 temp_k = pd.to_numeric(X[TEMP], errors="raise").astype(float) + 273.15
-                p_res_bar = pd.to_numeric(X[P_RES], errors="raise").astype(float) * 1.01325
+                p_res_bar = pd.to_numeric(X[P_RES], errors="raise").astype(float) * ATM_TO_BAR
                 co2_m = pd.to_numeric(X[CO2_MOL], errors="raise").astype(float)
                 pco2_bar = (p_res_bar.where(p_res_bar.gt(0)) * co2_m.where(co2_m.ge(0)) / 100.0).clip(lower=1e-5)
                 out[col] = (5.8 - 1710.0 / temp_k.where(temp_k.gt(0)) + 0.67 * np.log10(pco2_bar)).astype(float)
+            elif col == "water_flow":
+                q_liq = pd.to_numeric(X[FLOW], errors="raise").astype(float).clip(lower=0.0)
+                wc_s = pd.to_numeric(X[WC], errors="raise").astype(float).clip(lower=0.0, upper=100.0)
+                out[col] = (q_liq * wc_s / 100.0).astype(float)
+            elif col == "t_wh_ramey":
+                t_c = pd.to_numeric(X[TEMP], errors="raise").to_numpy(dtype=float)
+                h_p = pd.to_numeric(X[PUMP_DEPTH], errors="raise").to_numpy(dtype=float)
+                q_l = pd.to_numeric(X[FLOW], errors="raise").to_numpy(dtype=float)
+                out[col] = ramey_wellhead_temp(t_c, h_p, q_l).astype(float)
+            elif col == "cr_norsok_log10":
+                t_c = pd.to_numeric(X[TEMP], errors="raise").to_numpy(dtype=float)
+                p_r = pd.to_numeric(X[P_RES], errors="raise").to_numpy(dtype=float)
+                h_w = pd.to_numeric(X[WELL_DEPTH], errors="raise").to_numpy(dtype=float)
+                p_est_bar = np.where(np.isfinite(p_r) & (p_r > 0.0), p_r, 0.08 * np.maximum(h_w, 500.0)) * ATM_TO_BAR
+                co2_m = pd.to_numeric(X[CO2_MOL], errors="raise").to_numpy(dtype=float)
+                q_l = np.maximum(pd.to_numeric(X[FLOW], errors="raise").to_numpy(dtype=float), 0.0)
+                I_arr, _ = ionic_strength_and_cbe(
+                    pd.to_numeric(X[CA], errors="raise").to_numpy(dtype=float),
+                    pd.to_numeric(X[MG], errors="raise").to_numpy(dtype=float),
+                    pd.to_numeric(X[NA_K], errors="raise").to_numpy(dtype=float),
+                    pd.to_numeric(X[CL], errors="raise").to_numpy(dtype=float),
+                    pd.to_numeric(X[SO4], errors="raise").to_numpy(dtype=float),
+                    pd.to_numeric(X[HCO3], errors="raise").to_numpy(dtype=float),
+                    pd.to_numeric(X[CO3], errors="raise").to_numpy(dtype=float),
+                )
+                I_eff = np.where(np.isfinite(I_arr), I_arr, 0.5)
+                fco2 = norsok_co2_fugacity(p_est_bar, t_c, co2_m)
+                ph_is, _ = oddo_tomson_ph_and_si(
+                    t_c, p_est_bar, I_eff,
+                    pd.to_numeric(X[HCO3], errors="raise").to_numpy(dtype=float),
+                    pd.to_numeric(X[CA], errors="raise").to_numpy(dtype=float),
+                    fco2,
+                )
+                # Nominal 73 mm inner diameter (0.062 m) so tubing diameter is NEVER accessed or leaked.
+                v_nom = (q_l / 86400.0) / (np.pi * (0.062 ** 2) / 4.0)
+                tau_nom = np.maximum(0.5 * 0.005 * 1000.0 * (v_nom ** 2), 1.0)
+                cr = mechanistic_co2_rate(t_c, fco2, ph_is, I_eff, tau_w_pa=tau_nom)
+                out[col] = np.where(np.isfinite(cr), np.log10(np.maximum(cr, 1e-4)), np.nan).astype(float)
             elif col in REG_CATS:
                 out[col] = X[col].where(X[col].notna(), MISSING_CATEGORY).astype(str).str.strip()
             else:

@@ -19,8 +19,27 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from xgboost import DMatrix, XGBClassifier
 
-from src.data import CATEGORIES, CO2, FEATURES, FLOW, PH, WATER_CUT, WATER_FLOW
+from src.data import CATEGORIES, CO2, CO2_MOL, FEATURES, FLOW, PH, WATER_CUT, WATER_FLOW
 from src.features import FeatureBuilder, build_linear_preprocessor
+
+_MONOTONE_WATER: dict[str, int] = {WATER_CUT: 1, WATER_FLOW: 1}
+_MONOTONE_THERMO: dict[str, int] = {
+    WATER_CUT: 1,
+    WATER_FLOW: 1,
+    CO2_MOL: 1,
+    CO2: 1,
+    "f_co2_res": 1,
+    "f_co2_wh": 1,
+    "cr_mech_log10": 1,
+    "ph_in_situ_res": -1,
+    "tau_w_liq": 1,
+    "water_wetting": 1,
+}
+
+
+def _monotone_vector(cols: list[str], monotone_mode: str = "water") -> list[int]:
+    signs = _MONOTONE_THERMO if monotone_mode == "thermo" else _MONOTONE_WATER
+    return [signs.get(c, 0) for c in cols]
 
 # Ensure sandbox-safe cache dirs before importing skrub/tabpfn lazily.
 os.environ.setdefault("SKB_DATA_DIRECTORY", "/tmp/skrub_data")
@@ -303,12 +322,13 @@ def make_catboost(
     learning_rate: float = 0.03,
     l2_leaf_reg: float = 5.0,
     use_monotone: bool = False,
+    monotone_mode: str = "water",
     n_seeds: int = 1,
     random_seed: int = 42,
 ) -> Pipeline:
     f1 = tuple(f1_features or ())
     cols = list(FEATURES) + list(f1)
-    mono = [1 if c in (WATER_CUT, WATER_FLOW) else 0 for c in cols] if use_monotone else None
+    mono = _monotone_vector(cols, monotone_mode) if use_monotone else None
     clf = SeedBaggedCatBoost(
         cat_features=list(CATEGORIES),
         depth=depth,
@@ -357,11 +377,12 @@ def make_xgboost(
     colsample_bytree: float = 0.8,
     reg_lambda: float = 5.0,
     use_monotone: bool = True,
+    monotone_mode: str = "water",
     random_seed: int = 42,
 ) -> Pipeline:
     f1 = tuple(f1_features or ())
     cols = list(FEATURES) + list(f1)
-    mono = tuple(1 if c in (WATER_CUT, WATER_FLOW) else 0 for c in cols) if use_monotone else None
+    mono = tuple(_monotone_vector(cols, monotone_mode)) if use_monotone else None
     params: dict[str, Any] = dict(
         objective="binary:logistic",
         eval_metric="logloss",

@@ -1,5 +1,5 @@
 {
-  "version": "v3",
+  "version": "v4",
   "random_seed": 42,
   "cv_seeds": [42, 43, 44, 45, 46],
   "cv_splits": 5,
@@ -51,6 +51,18 @@
     "reg_lambda": [5.0, 10.0],
     "use_monotone": [false, true]
   },
+  "xgboost_thermo": {
+    "f1_features": ["f_co2_res", "ph_in_situ_res", "delta_si_caco3", "cr_mech_log10"],
+    "grid": {
+      "n_estimators": [200, 300],
+      "max_depth": [3, 4],
+      "learning_rate": [0.03],
+      "min_child_weight": [3.0, 5.0],
+      "subsample": [0.8],
+      "colsample_bytree": [0.8],
+      "reg_lambda": [5.0, 10.0]
+    }
+  },
   "tabpfn": {
     "cv_n_estimators": 4,
     "final_n_estimators": 8,
@@ -62,6 +74,8 @@
     {"key": "ens_cb_tabpfn_50", "label": "SoftVoting: CatBoost + TabPFN v2 (50/50)", "weights": {"catboost": 0.50, "tabpfn": 0.50}},
     {"key": "ens_cb_rf_tabpfn", "label": "SoftVoting: CatBoost + RF + TabPFN v2 (35/25/40)", "weights": {"catboost": 0.35, "rf": 0.25, "tabpfn": 0.40}},
     {"key": "ens_cb_xgb_tabpfn", "label": "SoftVoting: CatBoost + XGBoost + TabPFN v2 (35/20/45)", "weights": {"catboost": 0.35, "xgboost": 0.20, "tabpfn": 0.45}},
-    {"key": "ens_4way", "label": "SoftVoting: CatBoost + RF + XGBoost + TabPFN v2 (30/20/15/35)", "weights": {"catboost": 0.30, "rf": 0.20, "xgboost": 0.15, "tabpfn": 0.35}}
+    {"key": "ens_cb_xgbthermo_tabpfn", "label": "SoftVoting: CatBoost + XGBoost(thermo+mono) + TabPFN v2 (35/20/45)", "weights": {"catboost": 0.35, "xgboost_thermo": 0.20, "tabpfn": 0.45}},
+    {"key": "ens_4way", "label": "SoftVoting: CatBoost + RF + XGBoost + TabPFN v2 (30/20/15/35)", "weights": {"catboost": 0.30, "rf": 0.20, "xgboost": 0.15, "tabpfn": 0.35}},
+    {"key": "ens_4way_thermo", "label": "SoftVoting: CatBoost + RF + XGBoost(thermo+mono) + TabPFN v2 (30/20/15/35)", "weights": {"catboost": 0.30, "rf": 0.20, "xgboost_thermo": 0.15, "tabpfn": 0.35}}
   ]
 }
