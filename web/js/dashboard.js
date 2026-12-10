@@ -8,6 +8,7 @@ import {
   renderRiskMatrixScatter,
   renderRunsTrendChart,
   renderShapChart,
+  renderTopRiskWellsChart,
 } from './charts.js';
 
 const $ = id => document.getElementById(id);
@@ -631,32 +632,59 @@ function renderKPIsAndDonut() {
 
 function renderFieldBars(containerId, limit) {
   const container = $(containerId);
+  if (!container) return;
+  const card = container.closest('.card');
+  const grid = card ? card.closest('.analytics-grid') : null;
+
   if (!state.rows.length) {
+    if (card) card.hidden = false;
+    if (grid) grid.classList.remove('single-col');
     container.innerHTML = '<div class="empty-mini">Нет загруженных данных</div>';
     return;
   }
 
   const map = new Map();
   state.rows.forEach(row => {
-    const f = row.field || '—';
-    if (!map.has(f)) map.set(f, { field: f, total: 0, red: 0 });
+    const f = (row.field || '').trim();
+    if (!f || f === '—') return;
+    if (!map.has(f)) map.set(f, { field: f, total: 0, red: 0, yellow: 0, green: 0 });
     const item = map.get(f);
     item.total += 1;
-    if (getRowMetrics(row).zone === 'red') item.red += 1;
+    const z = getRowMetrics(row).zone;
+    if (z === 'red') item.red += 1;
+    else if (z === 'yellow') item.yellow += 1;
+    else if (z === 'green') item.green += 1;
   });
 
+  // Hide card cleanly when uploaded file has no "Месторождение" column (e.g. classification/test.csv)
+  if (map.size === 0) {
+    if (card) card.hidden = true;
+    if (grid) grid.classList.add('single-col');
+    return;
+  }
+
+  if (card) card.hidden = false;
+  if (grid) grid.classList.remove('single-col');
+
   const sorted = [...map.values()]
-    .sort((a, b) => (b.red / b.total) - (a.red / a.total) || b.red - a.red)
+    .sort((a, b) => ((b.red + b.yellow * 0.5) / b.total) - ((a.red + a.yellow * 0.5) / a.total) || b.red - a.red)
     .slice(0, limit);
 
   container.innerHTML = sorted.map(item => {
-    const pct = Math.round((item.red / item.total) * 100);
-    const fillClass = pct >= 40 ? 'fill-red' : pct >= 20 ? 'fill-yellow' : 'fill-green';
+    const redPct = (item.red / item.total) * 100;
+    const yellowPct = (item.yellow / item.total) * 100;
+    const greenPct = (item.green / item.total) * 100;
+    const probPct = Math.round(((item.red + item.yellow) / item.total) * 100);
+    const titleTip = `${item.field}: красная ${item.red}, жёлтая ${item.yellow}, зелёная ${item.green} (всего ${item.total})`;
     return `
-      <div class="bar-row">
-        <span class="bar-label" title="${escapeHtml(item.field)}">${escapeHtml(item.field)}</span>
-        <div class="bar-track"><div class="bar-fill ${fillClass}" style="width: ${pct}%"></div></div>
-        <span class="bar-val mono">${item.red}/${item.total} (${pct}%)</span>
+      <div class="bar-row bar-row-detailed" title="${escapeHtml(titleTip)}">
+        <span class="bar-label">${escapeHtml(item.field)}</span>
+        <div class="bar-track bar-track-stacked">
+          ${redPct > 0 ? `<div class="bar-seg seg-red" style="width:${redPct.toFixed(1)}%"></div>` : ''}
+          ${yellowPct > 0 ? `<div class="bar-seg seg-yellow" style="width:${yellowPct.toFixed(1)}%"></div>` : ''}
+          ${greenPct > 0 ? `<div class="bar-seg seg-green" style="width:${greenPct.toFixed(1)}%"></div>` : ''}
+        </div>
+        <span class="bar-val mono"><b class="risk-red">${item.red}</b>/<span class="risk-yellow">${item.yellow}</span>/${item.total} (${probPct}%)</span>
       </div>
     `;
   }).join('');
@@ -676,6 +704,9 @@ function buildChartItems() {
       isRatePredicted: m.isRatePredicted,
       predP10: m.predP10,
       predP90: m.predP90,
+      cofScore: m.cofScore,
+      cofLevel: m.cofLevel,
+      riskOverrideApplied: m.riskOverrideApplied,
       topFactors: m.topFactors,
     };
   });
@@ -707,14 +738,51 @@ function renderAllCharts() {
 
   renderProbabilityHistogram($('probHistogramChart'), items, thr, redThr);
 
+  // 1. Risk Matrix Scatter (Rate -> Depth -> RBI CoF; hide card if none available)
+  const scatterBox = $('riskMatrixChart');
+  const scatterCard = scatterBox ? scatterBox.closest('.card') : null;
+  const topGrid = scatterCard ? scatterCard.closest('.analytics-grid') : null;
+  const scatterRes = renderRiskMatrixScatter(scatterBox, items, state.hasRegression, openWellModal);
+
   const scatterSub = $('scatterSub');
-  if (scatterSub) {
-    scatterSub.textContent = state.hasRegression
+  if (scatterSub && scatterRes.rendered) {
+    scatterSub.textContent = scatterRes.mode === 'rate'
       ? 'Вероятность отказа (%) × Скорость коррозии (мм/год)'
-      : 'Вероятность отказа (%) × Глубина скважины (м)';
+      : scatterRes.mode === 'depth'
+        ? 'Вероятность отказа (%) × Глубина скважины (м)'
+        : 'Матрица RBI: Вероятность отказа PoF (%) × Последствия CoF';
   }
-  renderRiskMatrixScatter($('riskMatrixChart'), items, state.hasRegression, openWellModal);
-  renderRateIntervalChart($('rateIntervalChart'), items, openWellModal);
+  if (scatterCard) {
+    const hideScatter = state.rows.length > 0 && !scatterRes.rendered;
+    scatterCard.hidden = hideScatter;
+    if (topGrid) topGrid.classList.toggle('single-col', hideScatter);
+  }
+
+  // 2. Rate Interval Chart (p10-p90) OR Top-10 Highest Risk Wells when regression is skipped
+  const rateBox = $('rateIntervalChart');
+  const rateCard = rateBox ? rateBox.closest('.card') : null;
+  const rateTitle = rateCard ? rateCard.querySelector('.card-head h2') : null;
+  const rateSub = rateCard ? rateCard.querySelector('.card-head .card-sub') : null;
+  const rateBadge = rateCard ? rateCard.querySelector('.card-head .badge') : null;
+  const hasRates = state.hasRegression && items.some(x => x.isRatePredicted && x.displayRate !== null);
+
+  if (hasRates) {
+    if (rateTitle) rateTitle.textContent = 'Прогноз скорости коррозии (p10–p90)';
+    if (rateSub) rateSub.textContent = 'Топ-10 скважин с доверительным интервалом';
+    if (rateBadge) rateBadge.textContent = 'Range Chart';
+    renderRateIntervalChart(rateBox, items, openWellModal);
+  } else if (state.rows.length > 0) {
+    if (rateTitle) rateTitle.textContent = 'Топ-10 скважин с наибольшим риском';
+    if (rateSub) rateSub.textContent = 'Приоритетный список на диагностику (клик → карточка)';
+    if (rateBadge) rateBadge.textContent = 'Топ риска';
+    renderTopRiskWellsChart(rateBox, items, openWellModal);
+  } else {
+    if (rateTitle) rateTitle.textContent = 'Прогноз скорости коррозии (p10–p90)';
+    if (rateSub) rateSub.textContent = 'Топ-10 скважин с доверительным интервалом';
+    if (rateBadge) rateBadge.textContent = 'Range Chart';
+    renderRateIntervalChart(rateBox, items, openWellModal);
+  }
+
   renderGlobalShapChart(items);
 }
 

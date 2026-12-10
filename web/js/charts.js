@@ -180,17 +180,43 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
  * 2. Risk Matrix Scatter Plot: Failure Probability (%) vs Corrosion Rate (mm/yr) or Depth (m)
  */
 export function renderRiskMatrixScatter(container, items, hasRegression, onWellClick) {
-  if (!container) return;
-  const pts = items.filter(it => it.riskPct !== null && (hasRegression ? it.displayRate !== null : it.depth !== null));
-  if (!pts.length) {
-    container.innerHTML = '<div class="empty-mini">Недостаточно данных для построения матрицы рисков</div>';
-    return;
+  if (!container) return { rendered: false, mode: null };
+
+  const ratePts = hasRegression ? items.filter(it => it.riskPct !== null && it.displayRate !== null) : [];
+  const depthPts = items.filter(it => it.riskPct !== null && it.depth !== null);
+  const cofPts = items.filter(it => it.riskPct !== null && it.cofScore !== null && it.cofScore !== undefined);
+
+  let mode = null;
+  let pts = [];
+  if (ratePts.length) {
+    mode = 'rate';
+    pts = ratePts;
+  } else if (depthPts.length) {
+    mode = 'depth';
+    pts = depthPts;
+  } else if (cofPts.length) {
+    mode = 'cof';
+    pts = cofPts;
   }
 
-  const yVals = pts.map(p => (hasRegression ? p.displayRate : p.depth));
-  const yMaxRaw = Math.max(...yVals, hasRegression ? 1 : 500);
-  const yMax = hasRegression ? Math.ceil(yMaxRaw * 1.15 * 10) / 10 : Math.ceil((yMaxRaw * 1.1) / 500) * 500;
-  const yLabel = hasRegression ? 'Скорость коррозии (ML), мм/год' : 'Глубина скважины, м';
+  if (!pts.length) {
+    container.innerHTML = '<div class="empty-mini">Недостаточно данных для построения матрицы рисков</div>';
+    return { rendered: false, mode: null };
+  }
+
+  const getY = p => (mode === 'rate' ? p.displayRate : mode === 'depth' ? p.depth : p.cofScore);
+  const yVals = pts.map(getY);
+  const yMaxRaw = Math.max(...yVals, mode === 'rate' ? 1 : mode === 'depth' ? 500 : 10);
+  const yMax = mode === 'rate'
+    ? Math.ceil(yMaxRaw * 1.15 * 10) / 10
+    : mode === 'depth'
+      ? Math.ceil((yMaxRaw * 1.1) / 500) * 500
+      : Math.max(10, Math.ceil(yMaxRaw * 1.15));
+  const yLabel = mode === 'rate'
+    ? 'Скорость коррозии (ML), мм/год'
+    : mode === 'depth'
+      ? 'Глубина скважины, м'
+      : 'Индекс последствий (CoF), баллы';
 
   const W = 560;
   const H = 260;
@@ -223,7 +249,7 @@ export function renderRiskMatrixScatter(container, items, hasRegression, onWellC
     svg.appendChild(svgEl('text', {
       x: pad.left - 8, y: y + 3,
       class: 'chart-axis-text', 'text-anchor': 'end',
-    }, hasRegression ? val.toFixed(1) : Math.round(val)));
+    }, mode === 'rate' ? val.toFixed(1) : Math.round(val)));
   }
 
   // Grid X (0..100%)
@@ -259,7 +285,7 @@ export function renderRiskMatrixScatter(container, items, hasRegression, onWellC
 
   renderPts.forEach(p => {
     const cx = pad.left + (Math.min(100, Math.max(0, p.riskPct)) / 100) * plotW;
-    const yVal = hasRegression ? p.displayRate : p.depth;
+    const yVal = getY(p);
     const cy = pad.top + plotH - (Math.min(yMax, Math.max(0, yVal)) / yMax) * plotH;
     const color = p.zone === 'red' ? 'var(--red)' : p.zone === 'yellow' ? 'var(--yellow)' : 'var(--green)';
 
@@ -280,7 +306,7 @@ export function renderRiskMatrixScatter(container, items, hasRegression, onWellC
         <div class="tt-title">Скважина ${escapeHtml(p.well)}</div>
         <div class="tt-row"><span>Месторождение:</span><strong>${escapeHtml(p.field)}</strong></div>
         <div class="tt-row"><span>Риск отказа:</span><strong>${p.riskPct}%</strong></div>
-        ${rateLine}${rangeLine}
+        ${rateLine}${rangeLine}${mode === 'cof' ? `<div class="tt-row"><span>Последствия (CoF):</span><strong>${p.cofScore} балл.</strong></div>` : ''}
         <div class="tt-hint">Кликните для открытия карточки</div>
       `;
     });
@@ -290,6 +316,78 @@ export function renderRiskMatrixScatter(container, items, hasRegression, onWellC
       if (onWellClick) onWellClick(p.index);
     });
     svg.appendChild(dot);
+  });
+
+  container.innerHTML = '';
+  container.appendChild(svg);
+  return { rendered: true, mode };
+}
+
+/**
+ * 2b. Top-10 Highest-Risk Wells Horizontal Bar Chart (fallback when regression is not active)
+ */
+export function renderTopRiskWellsChart(container, items, onWellClick) {
+  if (!container) return;
+  const top = items
+    .filter(x => x.riskPct !== null)
+    .sort((a, b) => b.riskPct - a.riskPct)
+    .slice(0, 10);
+
+  if (!top.length) {
+    container.innerHTML = '<div class="empty-mini">Нет загруженных данных</div>';
+    return;
+  }
+
+  const rowH = 26;
+  const W = 540;
+  const pad = { top: 12, right: 56, bottom: 24, left: 96 };
+  const H = pad.top + pad.bottom + top.length * rowH;
+  const plotW = W - pad.left - pad.right;
+
+  const svg = createSvg(W, H);
+
+  for (let i = 0; i <= 4; i += 1) {
+    const val = i * 25;
+    const x = pad.left + (plotW * i) / 4;
+    svg.appendChild(svgEl('line', {
+      x1: x, y1: pad.top, x2: x, y2: H - pad.bottom,
+      class: 'chart-grid-line',
+    }));
+    svg.appendChild(svgEl('text', {
+      x, y: H - 6, class: 'chart-axis-text', 'text-anchor': 'middle',
+    }, `${val}%`));
+  }
+
+  top.forEach((item, idx) => {
+    const cy = pad.top + idx * rowH + rowH / 2;
+    const barW = Math.max(4, (Math.min(100, item.riskPct) / 100) * plotW);
+    const color = item.zone === 'red' ? 'var(--red)' : item.zone === 'yellow' ? 'var(--yellow)' : 'var(--green)';
+
+    svg.appendChild(svgEl('text', {
+      x: pad.left - 8, y: cy + 4,
+      class: 'chart-axis-text mono', 'text-anchor': 'end',
+    }, item.well));
+
+    const rect = svgEl('rect', {
+      x: pad.left, y: cy - 6, width: barW, height: 12, rx: 3,
+      fill: color, 'fill-opacity': 0.88, class: 'chart-bar-interactive',
+    });
+    bindTooltip(rect, () => `
+      <div class="tt-title">Скважина ${escapeHtml(item.well)}${item.riskOverrideApplied ? ' [P0]' : ''}</div>
+      <div class="tt-row"><span>Риск отказа:</span><strong>${item.riskPct}%</strong></div>
+      ${item.field && item.field !== '—' ? `<div class="tt-row"><span>Месторождение:</span><strong>${escapeHtml(item.field)}</strong></div>` : ''}
+      <div class="tt-hint">Кликните для открытия карточки</div>
+    `);
+    rect.addEventListener('click', () => {
+      hideTooltip();
+      if (onWellClick) onWellClick(item.index);
+    });
+    svg.appendChild(rect);
+
+    svg.appendChild(svgEl('text', {
+      x: W - 6, y: cy + 4,
+      fill: color, class: 'chart-val-text mono', 'text-anchor': 'end',
+    }, `${item.riskPct}%`));
   });
 
   container.innerHTML = '';

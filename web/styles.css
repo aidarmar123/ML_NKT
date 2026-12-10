@@ -2204,3 +2204,26 @@ body {
   color: var(--yellow);
   background: var(--yellow-bg);
 }
+
+/* Smart single-column expansion & stacked field risk bars */
+.analytics-grid.single-col {
+  grid-template-columns: 1fr;
+}
+
+.bar-row-detailed {
+  grid-template-columns: 145px 1fr 112px;
+}
+
+.bar-track-stacked {
+  display: flex;
+  gap: 1px;
+}
+
+.bar-seg {
+  height: 100%;
+  transition: width 0.35s ease;
+}
+
+.bar-seg.seg-red { background: var(--red); }
+.bar-seg.seg-yellow { background: var(--yellow); }
+.bar-seg.seg-green { background: var(--green); opacity: 0.72; }
