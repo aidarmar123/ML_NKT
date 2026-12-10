@@ -153,13 +153,13 @@ async def predict_file(
         raise HTTPException(status_code=400, detail="Передан пустой файл")
     try:
         df_raw = read_uploaded_table(file.filename, content)
-        X_cls, wells, meta, X_reg, warnings = preprocess_raw_dataframe(df_raw)
+        X_cls, wells, meta, X_reg, warnings, df_phys = preprocess_raw_dataframe(df_raw)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=f"Не удалось прочитать файл: {exc}") from exc
 
-    result = run_inference(X_cls, wells, meta, X_reg, warnings)
+    result = run_inference(X_cls, wells, meta, X_reg, warnings, df_physics=df_phys)
     save_run(file.filename, user["display_name"], result)
     return result
 
@@ -171,8 +171,8 @@ def predict_row(
 ) -> dict[str, Any]:
     try:
         df_raw = pd.DataFrame([payload])
-        X_cls, wells, meta, X_reg, warnings = preprocess_raw_dataframe(df_raw)
+        X_cls, wells, meta, X_reg, warnings, df_phys = preprocess_raw_dataframe(df_raw)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    result = run_inference(X_cls, wells, meta, X_reg, warnings)
+    result = run_inference(X_cls, wells, meta, X_reg, warnings, df_physics=df_phys)
     return result["predictions"][0]

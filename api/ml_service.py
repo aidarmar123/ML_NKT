@@ -28,6 +28,12 @@ from src.data import NUMERIC_FEATURES, prepare_feature_frame
 from src.predict import build_prediction_frame
 
 try:
+    from src.physics import evaluate_physics_batch
+    PHYSICS_AVAILABLE = True
+except ImportError:
+    PHYSICS_AVAILABLE = False
+
+try:
     from scripts.prepare_regression import REG_CATS, REG_NUMERIC
     from src.regression.data import HIERARCHY_COLS, INPUT_COLUMNS_FULL, prepare_regression_frame
     from src.regression.predict import build_reg_prediction_frame
@@ -234,6 +240,7 @@ def get_health_info() -> dict[str, Any]:
         "reg_model_loaded": model_state["reg_loaded"],
         "reg_model_path": model_state["reg_path"],
         "reg_error": model_state["reg_error"],
+        "physics_available": PHYSICS_AVAILABLE,
         "threshold": float(artifact["threshold"]) if artifact else None,
         "red_threshold": (
             float(artifact["red_threshold"])
@@ -322,7 +329,7 @@ def read_uploaded_table(filename: str, content: bytes) -> pd.DataFrame:
 
 def preprocess_raw_dataframe(
     df_raw: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, pd.DataFrame | None, list[str]]:
+) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, pd.DataFrame | None, list[str], pd.DataFrame]:
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -444,7 +451,7 @@ def preprocess_raw_dataframe(
         if "Факты выявления коррозии НКТ на скважине" in df.columns
         else np.nan
     )
-    return X_cls, wells, meta, X_reg, warnings
+    return X_cls, wells, meta, X_reg, warnings, df
 
 
 def run_inference(
@@ -453,6 +460,7 @@ def run_inference(
     meta: pd.DataFrame,
     X_reg: pd.DataFrame | None = None,
     warnings: list[str] | None = None,
+    df_physics: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     if not model_state["loaded"] or model_state["artifact"] is None:
         raise HTTPException(
@@ -496,13 +504,30 @@ def run_inference(
             reg_df = None
             warn_list.append(f"Не удалось рассчитать скорость коррозии (регрессия): {exc}")
 
+    physics_assessments = None
+    if PHYSICS_AVAILABLE:
+        try:
+            physics_source = df_physics if df_physics is not None else X_cls
+            physics_assessments = evaluate_physics_batch(
+                df_raw=physics_source,
+                probs=pred_df["prob_corrosion"],
+                yellow_threshold=threshold,
+                red_threshold=red_threshold,
+                pred_rates=reg_df["pred_rate_mm_yr"] if reg_df is not None else None,
+                pred_p90s=reg_df["pred_p90_mm_yr"] if reg_df is not None else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            physics_assessments = None
+            warn_list.append(f"Физический слой RBI пропущен: {exc}")
+
     records: list[dict[str, Any]] = []
-    for idx, row in pred_df.iterrows():
+    for pos, (idx, row) in enumerate(pred_df.iterrows()):
         zone = str(row["risk_zone"])
         explanation = str(row["top_features_explanation"])
         m_depth = meta.at[idx, "depth"]
         m_rate = meta.at[idx, "rate"]
         m_fact = meta.at[idx, "fact_corrosion"]
+        phys = physics_assessments[pos].to_dict() if physics_assessments is not None else {}
 
         pred_rate = None
         pred_p10 = None
@@ -529,6 +554,7 @@ def run_inference(
                 "recommendation": RECOMMENDATIONS.get(zone, "Требуется оценка специалиста"),
                 "top_features_explanation": explanation,
                 "top_factors": parse_top_factors(explanation),
+                **phys,
                 "pred_rate_mm_yr": pred_rate,
                 "pred_p10_mm_yr": pred_p10,
                 "pred_p90_mm_yr": pred_p90,
@@ -568,6 +594,7 @@ def run_inference(
     return {
         "model_loaded": True,
         "reg_model_loaded": reg_df is not None,
+        "physics_enabled": physics_assessments is not None,
         "count": len(records),
         "threshold": threshold,
         "red_threshold": red_threshold,

@@ -154,9 +154,12 @@ def delete_user(user_id: int) -> bool:
 
 def save_run(filename: str, uploaded_by: str, result: dict[str, Any]) -> int:
     preds = result.get("predictions", [])
-    red = sum(1 for r in preds if r.get("risk_zone") == "red")
-    yellow = sum(1 for r in preds if r.get("risk_zone") == "yellow")
-    green = sum(1 for r in preds if r.get("risk_zone") == "green")
+    def _eff_zone(r: dict[str, Any]) -> str:
+        return str(r.get("failure_risk_zone") or r.get("risk_zone") or "").lower()
+
+    red = sum(1 for r in preds if _eff_zone(r) == "red")
+    yellow = sum(1 for r in preds if _eff_zone(r) == "yellow")
+    green = sum(1 for r in preds if _eff_zone(r) == "green")
     now = datetime.now(timezone.utc).isoformat()
 
     payload_to_store = {
