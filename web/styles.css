@@ -1384,3 +1384,106 @@ body {
 .modal-shap-wrap {
   margin-top: 6px;
 }
+
+/* ==========================================================================
+   DEV Mode Bar & Toggle
+   ========================================================================== */
+
+.dev-toggle {
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  padding: 5px 9px;
+  border-radius: 6px;
+  font: 600 11px 'JetBrains Mono', monospace;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.dev-toggle:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.dev-toggle.active {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.dev-metrics-bar {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  margin-bottom: 18px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px dashed var(--accent);
+  box-shadow: var(--shadow);
+}
+
+.dev-bar-tag {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.16);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+}
+
+.dev-metric-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dev-metric-label {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.dev-metric-vals {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dev-metric-vals strong {
+  font-size: 15px;
+  color: var(--text);
+}
+
+.dev-metric-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.dev-live-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--green-bg);
+  color: var(--green);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.dev-metric-sep {
+  width: 1px;
+  height: 30px;
+  background: var(--border);
+}
+
+@media (max-width: 768px) {
+  .dev-metric-sep {
+    display: none;
+  }
+}

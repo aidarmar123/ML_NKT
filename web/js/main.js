@@ -76,6 +76,21 @@ $('themeToggle').addEventListener('click', () => {
   applyTheme(cur === 'dark' ? 'light' : 'dark');
 });
 
+function applyDevMode(enabled) {
+  localStorage.setItem('corr_dev_mode', enabled ? '1' : '0');
+  const btn = $('devModeToggle');
+  const bar = $('devMetricsBar');
+  if (btn) btn.classList.toggle('active', enabled);
+  if (bar) bar.hidden = !enabled;
+}
+
+applyDevMode(localStorage.getItem('corr_dev_mode') === '1');
+$('devModeToggle').addEventListener('click', () => {
+  const cur = localStorage.getItem('corr_dev_mode') === '1';
+  applyDevMode(!cur);
+});
+
+
 $('loginForm').addEventListener('submit', async e => {
   e.preventDefault();
   $('loginError').hidden = true;

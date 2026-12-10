@@ -27,6 +27,8 @@ export const state = {
   elapsedMs: null,
   threshold: null,
   redThreshold: null,
+  modelMetrics: { classification: {}, regression: {} },
+  liveMetrics: null,
   server: {
     online: false,
     modelLoaded: false,
@@ -174,6 +176,8 @@ export function applyRunPayload(payload, fallbackFilename = '') {
   state.elapsedMs = payload.elapsed_ms ?? null;
   state.threshold = payload.threshold ?? null;
   state.redThreshold = payload.red_threshold ?? null;
+  if (payload.model_metrics) state.modelMetrics = payload.model_metrics;
+  state.liveMetrics = payload.live_metrics || null;
   state.page = 1;
 
   state.rows = payload.predictions.map((rec, idx) => {
@@ -208,6 +212,9 @@ export async function checkServerHealth() {
       redThreshold: data.red_threshold ?? null,
       error: data.error || '',
     };
+    if (data.model_metrics) {
+      state.modelMetrics = data.model_metrics;
+    }
   } catch (err) {
     state.server = {
       online: false,
@@ -219,6 +226,7 @@ export async function checkServerHealth() {
     };
   }
   renderStatus();
+  renderDevMetrics();
   return state.server;
 }
 
@@ -676,8 +684,73 @@ export function exportFilteredCSV() {
   URL.revokeObjectURL(a.href);
 }
 
+
+export function renderDevMetrics() {
+  const cls = (state.modelMetrics && state.modelMetrics.classification) || {};
+  const reg = (state.modelMetrics && state.modelMetrics.regression) || {};
+  const live = state.liveMetrics || {};
+
+  const prAucEl = $('devPrAuc');
+  const prAucSubEl = $('devPrAucSub');
+  if (prAucEl && prAucSubEl) {
+    const basePr = cls.pr_auc !== null && cls.pr_auc !== undefined ? Number(cls.pr_auc) : null;
+    const livePr = live.pr_auc !== null && live.pr_auc !== undefined ? Number(live.pr_auc) : null;
+
+    if (basePr !== null) {
+      prAucEl.textContent = basePr.toFixed(4);
+      const srcTag = cls.source ? `${cls.source}` : 'artifact';
+      const liveHtml = livePr !== null
+        ? ` · <span class="dev-live-pill">на файле: ${livePr.toFixed(4)} (n=${live.n_cls})</span>`
+        : '';
+      prAucSubEl.innerHTML = `${escapeHtml(srcTag)}${cls.model_label ? ` · ${escapeHtml(cls.model_label)}` : ''}${liveHtml}`;
+    } else if (livePr !== null) {
+      prAucEl.textContent = livePr.toFixed(4);
+      prAucSubEl.innerHTML = `<span class="dev-live-pill">на файле (n=${live.n_cls})</span>`;
+    } else {
+      prAucEl.textContent = '—';
+      prAucSubEl.textContent = state.server.modelLoaded ? 'нет metrics.json / фактов' : 'модель не загружена';
+    }
+  }
+
+  const r2El = $('devR2');
+  const r2SubEl = $('devR2Sub');
+  if (r2El && r2SubEl) {
+    const baseR2 = reg.r2 !== null && reg.r2 !== undefined ? Number(reg.r2) : null;
+    const liveR2 = live.r2 !== null && live.r2 !== undefined ? Number(live.r2) : null;
+
+    if (baseR2 !== null) {
+      r2El.textContent = baseR2.toFixed(4);
+      const srcTag = reg.source ? `${reg.source}` : 'artifact';
+      const liveHtml = liveR2 !== null
+        ? ` · <span class="dev-live-pill">на файле: ${liveR2.toFixed(4)} (n=${live.n_reg})</span>`
+        : '';
+      r2SubEl.innerHTML = `${escapeHtml(srcTag)}${reg.model_label ? ` · ${escapeHtml(reg.model_label)}` : ''}${liveHtml}`;
+    } else if (liveR2 !== null) {
+      r2El.textContent = liveR2.toFixed(4);
+      r2SubEl.innerHTML = `<span class="dev-live-pill">на файле (n=${live.n_reg})</span>`;
+    } else {
+      r2El.textContent = '—';
+      r2SubEl.textContent = state.server.regModelLoaded ? 'нет metrics.json / фактов' : 'регрессия не загружена';
+    }
+  }
+
+  const thrEl = $('devThresholds');
+  const latEl = $('devLatency');
+  if (thrEl && latEl) {
+    const t1 = state.threshold ?? state.server.threshold;
+    const t2 = state.redThreshold ?? state.server.redThreshold;
+    thrEl.textContent = t1 !== null
+      ? `${(t1 * 100).toFixed(1)}% / ${((t2 ?? t1) * 100).toFixed(1)}%`
+      : '—';
+    latEl.textContent = state.elapsedMs !== null
+      ? `инференс: ${state.elapsedMs} мс`
+      : 'ожидание расчёта';
+  }
+}
+
 export function renderAll() {
   renderStatus();
+  renderDevMetrics();
   renderKPIsAndDonut();
   renderAllCharts();
   renderFieldBars('allFieldsBars', 20);

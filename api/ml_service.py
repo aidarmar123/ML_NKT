@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import time
@@ -13,6 +14,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from fastapi import HTTPException
+from sklearn.metrics import average_precision_score, r2_score
 
 from scripts.prepare_classification import (
     CATEGORIES,
@@ -56,11 +58,127 @@ model_state: dict[str, Any] = {
     "path": str(DEFAULT_MODEL_PATH),
     "artifact": None,
     "error": None,
+    "cls_metrics": {},
     "reg_loaded": False,
     "reg_path": str(DEFAULT_REG_MODEL_PATH),
     "reg_artifact": None,
     "reg_error": None,
+    "reg_metrics": {},
 }
+
+
+def _safe_float(val: Any) -> float | None:
+    try:
+        num = float(val)
+        return num if np.isfinite(num) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_cls_metrics(model_path: Path) -> dict[str, Any]:
+    metrics_file = model_path.parent / "metrics.json"
+    if not metrics_file.exists():
+        return {}
+    try:
+        data = json.loads(metrics_file.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+    winner = data.get("winner") or {}
+    model_label = winner.get("label") or winner.get("family") or ""
+
+    # 1. Priority: closed Level 3 test metrics
+    l3_prob = (
+        (data.get("level3_test") or {})
+        .get("primary_train_only", {})
+        .get("prob_metrics", {})
+    )
+    if l3_prob and _safe_float(l3_prob.get("ap")) is not None:
+        return {
+            "pr_auc": _safe_float(l3_prob.get("ap")),
+            "roc_auc": _safe_float(l3_prob.get("roc_auc")),
+            "source": "test",
+            "model_label": model_label,
+        }
+
+    # 2. Fallback: Level 2 validation metrics for winner
+    finalists = (data.get("level2") or {}).get("finalists") or {}
+    winner_fin = None
+    if winner.get("family") in finalists:
+        winner_fin = finalists[winner["family"]]
+    else:
+        for fin in finalists.values():
+            if isinstance(fin, dict) and fin.get("label") == model_label:
+                winner_fin = fin
+                break
+
+    if isinstance(winner_fin, dict):
+        val_m = winner_fin.get("chosen_val") or winner_fin.get("cal_val") or winner_fin.get("raw_val") or {}
+        if _safe_float(val_m.get("ap")) is not None:
+            return {
+                "pr_auc": _safe_float(val_m.get("ap")),
+                "roc_auc": _safe_float(val_m.get("roc_auc")),
+                "source": "validation",
+                "model_label": model_label,
+            }
+        if _safe_float(winner_fin.get("cv_ap_mean")) is not None:
+            return {
+                "pr_auc": _safe_float(winner_fin.get("cv_ap_mean")),
+                "roc_auc": _safe_float(winner_fin.get("cv_roc_auc_mean")),
+                "source": "cv",
+                "model_label": model_label,
+            }
+
+    return {"model_label": model_label} if model_label else {}
+
+
+def _extract_reg_metrics(model_path: Path) -> dict[str, Any]:
+    metrics_file = model_path.parent / "metrics.json"
+    if not metrics_file.exists():
+        return {}
+    try:
+        data = json.loads(metrics_file.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+    winner = data.get("winner") or {}
+    model_label = winner.get("label") or winner.get("family") or ""
+
+    # 1. Priority: closed Level 3 test metrics
+    l3_m = (
+        (data.get("level3_test") or {})
+        .get("primary_train_only", {})
+        .get("metrics", {})
+    )
+    if l3_m and _safe_float(l3_m.get("r2")) is not None:
+        return {
+            "r2": _safe_float(l3_m.get("r2")),
+            "r2_log": _safe_float(l3_m.get("r2_log")),
+            "mae": _safe_float(l3_m.get("mae")),
+            "source": "test",
+            "model_label": model_label,
+        }
+
+    # 2. Fallback: Level 2 validation metrics for winner
+    val_m = winner.get("val") or {}
+    if _safe_float(val_m.get("r2")) is not None:
+        return {
+            "r2": _safe_float(val_m.get("r2")),
+            "r2_log": _safe_float(val_m.get("r2_log")),
+            "mae": _safe_float(val_m.get("mae")),
+            "source": "validation",
+            "model_label": model_label,
+        }
+    if _safe_float(winner.get("cv_r2_mean")) is not None:
+        return {
+            "r2": _safe_float(winner.get("cv_r2_mean")),
+            "r2_log": _safe_float(winner.get("cv_r2_log_mean")),
+            "mae": _safe_float(winner.get("cv_mae_mean")),
+            "source": "cv",
+            "model_label": model_label,
+        }
+
+    return {"model_label": model_label} if model_label else {}
 
 
 def load_model_artifacts(
@@ -71,12 +189,14 @@ def load_model_artifacts(
     if not cls_path.exists():
         model_state["loaded"] = False
         model_state["artifact"] = None
+        model_state["cls_metrics"] = {}
         model_state["error"] = f"Файл модели классификации не найден: {cls_path}"
     else:
         try:
             model_state["artifact"] = joblib.load(cls_path)
             model_state["loaded"] = True
             model_state["error"] = None
+            model_state["cls_metrics"] = _extract_cls_metrics(cls_path)
         except Exception as exc:  # noqa: BLE001
             model_state["loaded"] = False
             model_state["artifact"] = None
@@ -90,12 +210,14 @@ def load_model_artifacts(
     elif not reg_path.exists():
         model_state["reg_loaded"] = False
         model_state["reg_artifact"] = None
+        model_state["reg_metrics"] = {}
         model_state["reg_error"] = f"Файл модели регрессии не найден: {reg_path}"
     else:
         try:
             model_state["reg_artifact"] = joblib.load(reg_path)
             model_state["reg_loaded"] = True
             model_state["reg_error"] = None
+            model_state["reg_metrics"] = _extract_reg_metrics(reg_path)
         except Exception as exc:  # noqa: BLE001
             model_state["reg_loaded"] = False
             model_state["reg_artifact"] = None
@@ -118,6 +240,10 @@ def get_health_info() -> dict[str, Any]:
             if artifact and artifact.get("red_threshold") is not None
             else None
         ),
+        "model_metrics": {
+            "classification": model_state.get("cls_metrics") or {},
+            "regression": model_state.get("reg_metrics") or {},
+        },
     }
 
 
@@ -415,6 +541,29 @@ def run_inference(
             }
         )
 
+    # Compute live PR_AUC and R2 on the uploaded table if ground-truth columns are present
+    live_pr_auc: float | None = None
+    live_cls_n = 0
+    y_fact = meta["fact_corrosion"]
+    cls_mask = y_fact.notna() & y_fact.isin([0, 1])
+    if int(cls_mask.sum()) >= 2:
+        y_true_cls = y_fact[cls_mask].astype(int).to_numpy()
+        if len(np.unique(y_true_cls)) == 2:
+            y_prob_cls = pred_df.loc[cls_mask, "prob_corrosion"].astype(float).to_numpy()
+            live_pr_auc = _safe_float(average_precision_score(y_true_cls, y_prob_cls))
+            live_cls_n = int(cls_mask.sum())
+
+    live_r2: float | None = None
+    live_reg_n = 0
+    if reg_df is not None:
+        y_rate = meta["rate"]
+        reg_mask = y_rate.notna() & (y_rate > 0)
+        if int(reg_mask.sum()) >= 2:
+            y_true_reg = y_rate[reg_mask].astype(float).to_numpy()
+            y_pred_reg = reg_df.loc[reg_mask, "pred_rate_mm_yr"].astype(float).to_numpy()
+            live_r2 = _safe_float(r2_score(y_true_reg, y_pred_reg))
+            live_reg_n = int(reg_mask.sum())
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     return {
         "model_loaded": True,
@@ -424,5 +573,15 @@ def run_inference(
         "red_threshold": red_threshold,
         "elapsed_ms": elapsed_ms,
         "warnings": warn_list,
+        "model_metrics": {
+            "classification": model_state.get("cls_metrics") or {},
+            "regression": model_state.get("reg_metrics") or {},
+        },
+        "live_metrics": {
+            "pr_auc": live_pr_auc,
+            "n_cls": live_cls_n,
+            "r2": live_r2,
+            "n_reg": live_reg_n,
+        },
         "predictions": records,
     }

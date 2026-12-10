@@ -89,7 +89,7 @@
       </div>
 
       <div class="sidebar-footer">
-        <span>Локальный контур</span>
+        <button class="dev-toggle" id="devModeToggle" title="Показать/скрыть метрики модели (PR_AUC, R²)">DEV</button>
         <button class="theme-toggle" id="themeToggle" title="Переключить тему">☀ Светлая</button>
       </div>
     </aside>
@@ -109,6 +109,34 @@
           <button class="btn btn-ghost" id="exportBtn" disabled title="Экспортировать текущую таблицу в CSV">↓ Экспорт CSV</button>
         </div>
       </header>
+
+      <!-- DEV MODE METRICS BAR -->
+      <div class="dev-metrics-bar" id="devMetricsBar" hidden>
+        <div class="dev-bar-tag mono">DEV</div>
+        <div class="dev-metric-item">
+          <span class="dev-metric-label">Классификация · PR_AUC</span>
+          <div class="dev-metric-vals">
+            <strong class="mono" id="devPrAuc">—</strong>
+            <span class="dev-metric-sub" id="devPrAucSub">нет metrics.json</span>
+          </div>
+        </div>
+        <div class="dev-metric-sep"></div>
+        <div class="dev-metric-item">
+          <span class="dev-metric-label">Регрессия · R²</span>
+          <div class="dev-metric-vals">
+            <strong class="mono" id="devR2">—</strong>
+            <span class="dev-metric-sub" id="devR2Sub">нет metrics.json</span>
+          </div>
+        </div>
+        <div class="dev-metric-sep"></div>
+        <div class="dev-metric-item">
+          <span class="dev-metric-label">Пороги / Время</span>
+          <div class="dev-metric-vals">
+            <strong class="mono" id="devThresholds">—</strong>
+            <span class="dev-metric-sub" id="devLatency">ожидание расчёта</span>
+          </div>
+        </div>
+      </div>
 
       <!-- VIEW 1: OVERVIEW & REGISTRY (ALL ROLES) -->
       <section class="view active" id="view-overview">
