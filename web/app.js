@@ -33,10 +33,18 @@ const ALIASES = {
 };
 
 const RECOMMENDATIONS = {
+  critical: 'КРИТИЧЕСКИЙ ПРИОРИТЕТ (P0 / RBI): немедленная проверка ингибирования, герметичности и стали',
   red: 'Срочный осмотр НКТ / усиленное ингибирование',
   yellow: 'Дополнительная диагностика и контроль',
   green: 'Штатный режим эксплуатации',
   unknown: 'Недостаточно данных для оценки'
+};
+
+const COF_LABELS = {
+  catastrophic: 'Катастроф. (4)',
+  high: 'Высокий (3)',
+  medium: 'Средний (2)',
+  low: 'Низкий (1)'
 };
 
 const PAGE_TITLES = {
@@ -161,6 +169,7 @@ function parseCSV(text) {
 function normalizeZone(rawZone, predLabel, prob, threshold) {
   if (rawZone !== undefined && rawZone !== null && String(rawZone).trim() !== '') {
     const z = String(rawZone).toLowerCase().trim();
+    if (z.includes('crit') || z.includes('крит')) return 'critical';
     if (z.includes('red') || z.includes('красн') || z.includes('высок')) return 'red';
     if (z.includes('yellow') || z.includes('жёлт') || z.includes('желт') || z.includes('средн') || z.includes('вниман')) return 'yellow';
     if (z.includes('green') || z.includes('зел') || z.includes('низк')) return 'green';
@@ -189,20 +198,52 @@ function normalizePrediction(record) {
   const well = record['Cкважина'] ?? record['Скважина'] ?? record.well ?? record.Well;
   if (well === undefined || well === null || String(well).trim() === '') return null;
 
-  let prob = toNumber(record.prob_corrosion ?? record.corrosion_risk ?? record.probability ?? record.risk);
-  if (prob !== null && prob > 1) prob /= 100;
-  if (prob !== null) prob = Math.max(0, Math.min(1, prob));
+  let probMl = toNumber(record.prob_corrosion ?? record.corrosion_risk ?? record.probability ?? record.risk);
+  if (probMl !== null && probMl > 1) probMl /= 100;
+  if (probMl !== null) probMl = Math.max(0, Math.min(1, probMl));
+
+  let adjustedPof = toNumber(record.adjusted_pof_score);
+  if (adjustedPof !== null && adjustedPof > 1) adjustedPof /= 100;
+  if (adjustedPof !== null) adjustedPof = Math.max(0, Math.min(1, adjustedPof));
+
+  const prob = adjustedPof !== null ? adjustedPof : probMl;
 
   const predLabel = toNumber(record.pred_label ?? record.label);
   const threshold = toNumber(record.threshold);
   const redThreshold = toNumber(record.red_threshold);
   const rank = toNumber(record.risk_rank ?? record.rank);
-  const zone = normalizeZone(record.risk_zone ?? record.zone, predLabel, prob, threshold);
+  const hasPhysics = Boolean(record.failure_risk_zone || record.physics_status || adjustedPof !== null);
+  const mlZone = normalizeZone(record.ml_risk_zone ?? record.risk_zone ?? record.zone, predLabel, probMl, threshold);
+  const zone = hasPhysics
+    ? normalizeZone(record.failure_risk_zone ?? record.risk_zone, predLabel, prob, threshold)
+    : mlZone;
   const explanation = String(record.top_features_explanation ?? '').trim();
   const topFactors = Array.isArray(record.top_factors) && record.top_factors.length
     ? record.top_factors
     : parseFactorsString(explanation);
-  const recommendation = String(record.recommendation || RECOMMENDATIONS[zone] || '').trim();
+  const recommendation = String(
+    record.engineering_recommendation || record.recommendation || RECOMMENDATIONS[zone] || ''
+  ).trim();
+
+  // Physical RBI fields (src/physics.py)
+  const physicsDeltaLogit = toNumber(record.physics_delta_logit);
+  const cofLevel = record.cof_level ? String(record.cof_level).trim().toLowerCase() : '';
+  const cofScore = toNumber(record.cof_score);
+  const cofDrivers = Array.isArray(record.cof_drivers)
+    ? record.cof_drivers
+    : (record.cof_drivers ? String(record.cof_drivers).split(';').map(s => s.trim()).filter(Boolean) : []);
+  const riskOverrideApplied = Boolean(record.risk_override_applied);
+  const overrideReason = record.override_reason ? String(record.override_reason).trim() : '';
+  const feco3ProtectionApplied = Boolean(record.feco3_protection_applied);
+  const physicsStatus = record.physics_status ? String(record.physics_status).trim() : '';
+  const dataQualityWarnings = Array.isArray(record.data_quality_warnings)
+    ? record.data_quality_warnings
+    : (record.data_quality_warnings ? String(record.data_quality_warnings).split(';').map(s => s.trim()).filter(Boolean) : []);
+  const triggeredMechanisms = Array.isArray(record.triggered_mechanisms)
+    ? record.triggered_mechanisms
+    : (record.triggered_mechanisms
+      ? String(record.triggered_mechanisms).split(';').map(s => s.trim()).filter(Boolean).map(code => ({ code, priority: '', summary_ru: code }))
+      : []);
 
   // Regression fields (src/regression/predict.py)
   const predRate = toNumber(record.pred_rate_mm_yr ?? record.pred_corrosion_rate_mm_yr);
@@ -214,6 +255,20 @@ function normalizePrediction(record) {
   return {
     well: String(well).trim(),
     prob,
+    probMl,
+    adjustedPof,
+    hasPhysics,
+    physicsDeltaLogit,
+    cofLevel,
+    cofScore,
+    cofDrivers,
+    riskOverrideApplied,
+    overrideReason,
+    feco3ProtectionApplied,
+    physicsStatus,
+    dataQualityWarnings,
+    triggeredMechanisms,
+    mlZone,
     predLabel,
     threshold,
     redThreshold,
@@ -255,7 +310,9 @@ function getRowMetrics(row) {
 
   if (p && p.prob !== null) {
     const pct = Math.round(p.prob * 1000) / 10;
+    const mlPct = p.probMl !== null ? Math.round(p.probMl * 1000) / 10 : pct;
     const zoneMap = {
+      critical: { label: 'Критичная (RBI)', pill: 'pill-critical', riskClass: 'risk-critical', order: 0 },
       red: { label: 'Красная зона', pill: 'pill-red', riskClass: 'risk-red', order: 1 },
       yellow: { label: 'Жёлтая зона', pill: 'pill-yellow', riskClass: 'risk-yellow', order: 2 },
       green: { label: 'Зелёная зона', pill: 'pill-green', riskClass: 'risk-green', order: 3 },
@@ -264,6 +321,19 @@ function getRowMetrics(row) {
     const z = zoneMap[p.zone] || zoneMap.unknown;
     return {
       riskPct: pct,
+      mlRiskPct: mlPct,
+      hasPhysics: Boolean(p.hasPhysics),
+      physicsDeltaLogit: p.physicsDeltaLogit,
+      cofLevel: p.cofLevel || '',
+      cofScore: p.cofScore,
+      cofDrivers: p.cofDrivers || [],
+      riskOverrideApplied: Boolean(p.riskOverrideApplied),
+      overrideReason: p.overrideReason || '',
+      feco3ProtectionApplied: Boolean(p.feco3ProtectionApplied),
+      physicsStatus: p.physicsStatus || '',
+      dataQualityWarnings: p.dataQualityWarnings || [],
+      triggeredMechanisms: p.triggeredMechanisms || [],
+      mlZone: p.mlZone || p.zone,
       zone: p.zone,
       statusLabel: z.label,
       pillClass: z.pill,
@@ -287,6 +357,19 @@ function getRowMetrics(row) {
 
   // Fallback fact/demo mode
   const base = {
+    mlRiskPct: null,
+    hasPhysics: false,
+    physicsDeltaLogit: null,
+    cofLevel: '',
+    cofScore: null,
+    cofDrivers: [],
+    riskOverrideApplied: false,
+    overrideReason: '',
+    feco3ProtectionApplied: false,
+    physicsStatus: '',
+    dataQualityWarnings: [],
+    triggeredMechanisms: [],
+    mlZone: 'unknown',
     rank: null,
     explanation: '',
     topFactors: [],
@@ -521,8 +604,11 @@ function renderStatus() {
   }
 
   const badge = $('modeBadge');
+  const hasPhys = state.rows.some(r => r.prediction && r.prediction.hasPhysics);
   badge.textContent = isModel
-    ? (state.hasRegression ? 'ML_NKT: риск + скорость' : 'Прогноз ML_NKT')
+    ? (hasPhys
+      ? (state.hasRegression ? 'ML_NKT + Физика RBI + Скорость' : 'ML_NKT + Физика RBI')
+      : (state.hasRegression ? 'ML_NKT: риск + скорость' : 'Прогноз ML_NKT'))
     : 'Факт / Демо';
   badge.className = `badge ${isModel ? 'badge-model' : ''}`;
 
@@ -543,6 +629,7 @@ function renderStatus() {
 
 function renderKPIsAndDonut() {
   const total = state.rows.length;
+  let critical = 0;
   let red = 0;
   let yellow = 0;
   let green = 0;
@@ -551,22 +638,26 @@ function renderKPIsAndDonut() {
 
   state.rows.forEach(row => {
     const m = getRowMetrics(row);
-    if (m.zone === 'red') red += 1;
+    if (m.zone === 'critical') critical += 1;
+    else if (m.zone === 'red') red += 1;
     else if (m.zone === 'yellow') yellow += 1;
     else if (m.zone === 'green') green += 1;
     else unknown += 1;
     if (m.displayRate !== null) rates.push(m.displayRate);
   });
 
+  const urgentTotal = critical + red;
   const avgRate = rates.length ? (rates.reduce((a, b) => a + b, 0) / rates.length) : null;
   const isModel = state.mode === 'model';
 
   $('kpiTotal').textContent = total || '—';
-  $('kpiSourceBadge').textContent = total ? (isModel ? 'Оценено моделью' : 'Фактические данные') : 'Ожидание файла';
+  $('kpiSourceBadge').textContent = total ? (isModel ? 'Оценено ML + RBI' : 'Фактические данные') : 'Ожидание файла';
 
-  $('kpiHighLabel').textContent = isModel ? 'Красная зона (высокий риск)' : 'Коррозия зафиксирована';
-  $('kpiHigh').textContent = total ? red : '—';
-  $('kpiHighShare').textContent = total ? `${Math.round((red / total) * 100)}% от фонда` : 'Нет данных';
+  $('kpiHighLabel').textContent = isModel ? 'Критичная + Красная (RBI)' : 'Коррозия зафиксирована';
+  $('kpiHigh').textContent = total ? urgentTotal : '—';
+  $('kpiHighShare').textContent = total
+    ? `${Math.round((urgentTotal / total) * 100)}% от фонда${critical ? ` · ${critical} крит.` : ''}`
+    : 'Нет данных';
 
   $('kpiMedium').textContent = total ? yellow : '—';
   $('kpiMediumSub').textContent = isModel ? `${Math.round((yellow / (total || 1)) * 100)}% от фонда` : 'Появится с моделью';
@@ -578,17 +669,20 @@ function renderKPIsAndDonut() {
   $('donutTotal').textContent = total || '—';
   $('legRedName').textContent = isModel ? 'Красная зона' : 'Коррозия выявлена';
   $('legGreenName').textContent = isModel ? 'Зелёная зона' : 'Не зафиксирована';
+  $('legCriticalVal').textContent = total ? critical : '—';
   $('legRedVal').textContent = total ? red : '—';
   $('legYellowVal').textContent = total ? yellow : '—';
   $('legGreenVal').textContent = total ? green : '—';
   $('legUnknownVal').textContent = total ? unknown : '—';
 
   if (total > 0) {
-    const deg1 = (red / total) * 360;
+    const deg0 = (critical / total) * 360;
+    const deg1 = deg0 + (red / total) * 360;
     const deg2 = deg1 + (yellow / total) * 360;
     const deg3 = deg2 + (green / total) * 360;
     $('donutChart').style.background = `conic-gradient(
-      var(--red) 0deg ${deg1}deg,
+      var(--critical) 0deg ${deg0}deg,
+      var(--red) ${deg0}deg ${deg1}deg,
       var(--yellow) ${deg1}deg ${deg2}deg,
       var(--green) ${deg2}deg ${deg3}deg,
       var(--muted-dot) ${deg3}deg 360deg
@@ -611,7 +705,8 @@ function renderFieldBars(containerId, limit) {
     if (!map.has(f)) map.set(f, { field: f, total: 0, red: 0 });
     const item = map.get(f);
     item.total += 1;
-    if (getRowMetrics(row).zone === 'red') item.red += 1;
+    const z = getRowMetrics(row).zone;
+    if (z === 'red' || z === 'critical') item.red += 1;
   });
 
   const sorted = [...map.values()]
@@ -650,7 +745,7 @@ function renderTopWellsBars() {
   }
 
   container.innerHTML = top.map(({ row, m }) => {
-    const fillClass = m.zone === 'red' ? 'fill-red' : m.zone === 'yellow' ? 'fill-yellow' : 'fill-green';
+    const fillClass = m.zone === 'critical' ? 'fill-critical' : m.zone === 'red' ? 'fill-red' : m.zone === 'yellow' ? 'fill-yellow' : 'fill-green';
     return `
       <div class="bar-row">
         <span class="bar-label mono">${escapeHtml(row.well)}</span>
@@ -735,7 +830,6 @@ function renderTable() {
     const rankStr = m.rank !== null ? `#${m.rank}` : '—';
     const riskStr = m.riskPct !== null ? `${m.riskPct}%` : '—';
     const depthStr = row.depth !== null ? row.depth.toLocaleString('ru-RU') : '—';
-    const factorsStr = m.explanation || '—';
 
     let rateHtml = '—';
     if (m.isRatePredicted) {
@@ -745,12 +839,21 @@ function renderTable() {
       rateHtml = `${m.displayRate.toFixed(2)}${rangeStr}`;
     }
 
+    const physTag = m.riskOverrideApplied
+      ? ' <span class="pill pill-critical" title="Сработал P0 Safety Override">P0</span>'
+      : (m.cofLevel === 'catastrophic' || m.cofLevel === 'high'
+        ? ` <span class="pill pill-muted" title="Тяжесть последствий (CoF)">CoF:${m.cofScore ?? ''}</span>`
+        : '');
+    const factorsStr = m.triggeredMechanisms.length
+      ? `${m.triggeredMechanisms.map(tm => tm.code).join(', ')} · ${m.explanation || ''}`
+      : (m.explanation || '—');
+
     return `
       <tr data-row-index="${row.index}">
         <td class="mono">${rankStr}</td>
         <td class="well-id mono">${escapeHtml(row.well)}</td>
         <td class="mono risk-val ${m.riskClass}">${riskStr}</td>
-        <td><span class="pill ${m.pillClass}">${m.statusLabel}</span></td>
+        <td><span class="pill ${m.pillClass}">${m.statusLabel}</span>${physTag}</td>
         <td class="mono">${rateHtml}</td>
         <td>${escapeHtml(row.field)}</td>
         <td class="mono">${depthStr}</td>
@@ -804,6 +907,25 @@ function openWellModal(rowIndex) {
     ? `<div class="rec-box"><span>Пояснение модели скорости (${escapeHtml(m.predictionRegime || 'regression')})</span><p style="margin:0;font-size:12px">${escapeHtml(m.rateExplanation)}</p></div>`
     : '';
 
+  const physMechsHtml = m.hasPhysics
+    ? `<div class="detail-explanation">
+        <span>Физический слой RBI (${escapeHtml(m.physicsStatus || 'active')} · CoF: ${escapeHtml(COF_LABELS[m.cofLevel] || m.cofLevel || '—')}${m.physicsDeltaLogit !== null ? ` · Δlogit: ${m.physicsDeltaLogit >= 0 ? '+' : ''}${m.physicsDeltaLogit.toFixed(2)}` : ''})</span>
+        ${m.triggeredMechanisms.length
+          ? `<div class="factor-chips">${m.triggeredMechanisms.map(tm => {
+              const cls = tm.effect === 'dampen_pof' ? 'neg' : (tm.priority === 'P0' || tm.effect === 'increase_pof' ? 'pos' : '');
+              return `<span class="factor-chip ${cls}" title="${escapeHtml(tm.summary_ru || tm.code)}">${escapeHtml(tm.priority ? `[${tm.priority}] ` : '')}${escapeHtml(tm.summary_ru || tm.code)}</span>`;
+            }).join('')}</div>`
+          : '<p style="margin:4px 0 0;font-size:12px;color:var(--text-muted)">Специальные физические барьеры (P0/P1/P2) не активированы.</p>'}
+        ${m.dataQualityWarnings.length
+          ? `<p style="margin:6px 0 0;font-size:11px;color:var(--text-muted)">Замечания по данным: ${escapeHtml(m.dataQualityWarnings.join(', '))}</p>`
+          : ''}
+      </div>`
+    : '';
+
+  const riskDetailStr = m.hasPhysics && m.mlRiskPct !== null && m.mlRiskPct !== m.riskPct
+    ? `${m.riskPct}% <span style="font-size:11px;color:var(--text-muted)">(ML: ${m.mlRiskPct}%)</span>`
+    : (m.riskPct !== null ? `${m.riskPct}%` : '—');
+
   $('modalWellTitle').textContent = `Скважина ${row.well}`;
   $('modalWellBody').innerHTML = `
     <div class="detail-grid">
@@ -812,16 +934,16 @@ function openWellModal(rowIndex) {
         <strong>${escapeHtml(row.field)}</strong>
       </div>
       <div class="detail-item">
-        <span>Статус / Зона</span>
+        <span>Зона отказа (RBI)</span>
         <strong><span class="pill ${m.pillClass}">${m.statusLabel}</span></strong>
       </div>
       <div class="detail-item">
-        <span>Риск коррозии ${m.isModel ? '(модель)' : '(демо)'}</span>
-        <strong class="mono ${m.riskClass}">${m.riskPct !== null ? m.riskPct + '%' : '—'}</strong>
+        <span>Риск ${m.hasPhysics ? '(RBI / ML)' : (m.isModel ? '(модель)' : '(демо)')}</span>
+        <strong class="mono ${m.riskClass}">${riskDetailStr}</strong>
       </div>
       <div class="detail-item">
-        <span>Приоритет (rank)</span>
-        <strong class="mono">${m.rank !== null ? '#' + m.rank : '—'}</strong>
+        <span>Приоритет / CoF</span>
+        <strong class="mono">${m.rank !== null ? '#' + m.rank : '—'}${m.cofLevel ? ' · ' + escapeHtml(COF_LABELS[m.cofLevel] || m.cofLevel) : ''}</strong>
       </div>
       <div class="detail-item">
         <span>Прогноз скорости (p10–p90)</span>
@@ -832,13 +954,14 @@ function openWellModal(rowIndex) {
         <strong class="mono">${row.rate !== null ? row.rate.toFixed(2) + ' мм/год' : 'н/д'} · ${row.depth !== null ? row.depth.toLocaleString('ru-RU') + ' м' : '—'}</strong>
       </div>
     </div>
+    ${physMechsHtml}
     <div class="detail-explanation">
-      <span>Ключевые факторы риска (SHAP)</span>
+      <span>Ключевые факторы ML (SHAP)</span>
       ${renderFactorChipsHtml(m.topFactors, m.explanation)}
     </div>
     ${rateExplHtml}
     <div class="rec-box">
-      <span>Рекомендация по зоне</span>
+      <span>Инженерная рекомендация</span>
       <strong>${escapeHtml(m.recommendation)}</strong>
     </div>
   `;
@@ -926,9 +1049,10 @@ $('exportBtn').addEventListener('click', () => {
   const rows = getFilteredSortedRows();
   if (!rows.length) return;
   const header = [
-    'Приоритет', 'Скважина', 'Риск, %', 'Зона / Статус',
+    'Приоритет', 'Скважина', 'Риск RBI, %', 'Риск ML, %', 'Зона RBI', 'CoF',
     'Прогноз скорости, мм/год', 'p10, мм/год', 'p90, мм/год',
-    'Факт. скорость, мм/год', 'Месторождение', 'Глубина, м', 'Факторы', 'Рекомендация'
+    'Факт. скорость, мм/год', 'Месторождение', 'Глубина, м',
+    'Физические механизмы', 'Факторы ML', 'Рекомендация'
   ];
   const body = rows.map(row => {
     const m = getRowMetrics(row);
@@ -936,13 +1060,16 @@ $('exportBtn').addEventListener('click', () => {
       m.rank ?? '',
       row.well,
       m.riskPct ?? '',
+      m.mlRiskPct ?? '',
       m.statusLabel,
+      m.cofLevel || '',
       m.isRatePredicted ? m.displayRate.toFixed(2) : '',
       m.predP10 !== null ? m.predP10.toFixed(2) : '',
       m.predP90 !== null ? m.predP90.toFixed(2) : '',
       row.rate ?? '',
       row.field,
       row.depth ?? '',
+      m.triggeredMechanisms.map(tm => tm.code).join('; '),
       m.explanation,
       m.recommendation
     ];

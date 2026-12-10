@@ -26,6 +26,7 @@ from scripts.prepare_classification import (
     WELL,
 )
 from src.data import NUMERIC_FEATURES, prepare_feature_frame
+from src.physics import evaluate_physics_batch
 from src.predict import build_prediction_frame
 
 try:
@@ -204,14 +205,13 @@ def read_uploaded_table(filename: str, content: bytes) -> pd.DataFrame:
 
 def preprocess_raw_dataframe(
     df_raw: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, pd.DataFrame | None, list[str]]:
-    """Валидация таблицы по схеме data/ и подготовка матриц для классификации и регрессии."""
+) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, pd.DataFrame | None, list[str], pd.DataFrame]:
+    """Валидация таблицы по схеме data/ и подготовка матриц для классификации, регрессии и физического слоя."""
     errors: list[str] = []
     warnings: list[str] = []
 
     if df_raw is None or df_raw.empty:
         raise ValueError("Таблица не содержит строк с данными.")
-
     df = df_raw.copy()
     df.columns = [str(c).strip() for c in df.columns]
 
@@ -333,7 +333,7 @@ def preprocess_raw_dataframe(
         if "Факты выявления коррозии НКТ на скважине" in df.columns
         else np.nan
     )
-    return X_cls, wells, meta, X_reg, warnings
+    return X_cls, wells, meta, X_reg, warnings, df
 
 
 def run_inference(
@@ -342,6 +342,7 @@ def run_inference(
     meta: pd.DataFrame,
     X_reg: pd.DataFrame | None = None,
     warnings: list[str] | None = None,
+    df_physics: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     if not model_state["loaded"] or model_state["artifact"] is None:
         raise HTTPException(
@@ -386,13 +387,24 @@ def run_inference(
             reg_df = None
             warn_list.append(f"Не удалось рассчитать скорость коррозии (регрессия): {exc}")
 
+    physics_source = df_physics if df_physics is not None else X_cls
+    physics_assessments = evaluate_physics_batch(
+        df_raw=physics_source,
+        probs=pred_df["prob_corrosion"],
+        yellow_threshold=threshold,
+        red_threshold=red_threshold,
+        pred_rates=reg_df["pred_rate_mm_yr"] if reg_df is not None else None,
+        pred_p90s=reg_df["pred_p90_mm_yr"] if reg_df is not None else None,
+    )
+
     records: list[dict[str, Any]] = []
-    for idx, row in pred_df.iterrows():
+    for pos, (idx, row) in enumerate(pred_df.iterrows()):
         zone = str(row["risk_zone"])
         explanation = str(row["top_features_explanation"])
         m_depth = meta.at[idx, "depth"]
         m_rate = meta.at[idx, "rate"]
         m_fact = meta.at[idx, "fact_corrosion"]
+        phys = physics_assessments[pos].to_dict()
 
         pred_rate = None
         pred_p10 = None
@@ -419,6 +431,8 @@ def run_inference(
                 "recommendation": RECOMMENDATIONS.get(zone, "Требуется оценка специалиста"),
                 "top_features_explanation": explanation,
                 "top_factors": parse_top_factors(explanation),
+                # Физический RBI-слой (PoF-модификаторы, CoF, P0 Safety Overrides)
+                **phys,
                 # Прогноз скорости коррозии (None если модель регрессии неактивна)
                 "pred_rate_mm_yr": pred_rate,
                 "pred_p10_mm_yr": pred_p10,
@@ -481,23 +495,23 @@ async def predict_file(file: UploadFile = File(...)) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Передан пустой файл")
     try:
         df_raw = read_uploaded_table(file.filename, content)
-        X_cls, wells, meta, X_reg, warnings = preprocess_raw_dataframe(df_raw)
+        X_cls, wells, meta, X_reg, warnings, df_phys = preprocess_raw_dataframe(df_raw)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=f"Не удалось прочитать файл: {exc}") from exc
 
-    return run_inference(X_cls, wells, meta, X_reg, warnings)
+    return run_inference(X_cls, wells, meta, X_reg, warnings=warnings, df_physics=df_phys)
 
 
 @app.post("/predict-row")
 def predict_row(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         df_raw = pd.DataFrame([payload])
-        X_cls, wells, meta, X_reg, warnings = preprocess_raw_dataframe(df_raw)
+        X_cls, wells, meta, X_reg, warnings, df_phys = preprocess_raw_dataframe(df_raw)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    result = run_inference(X_cls, wells, meta, X_reg, warnings)
+    result = run_inference(X_cls, wells, meta, X_reg, warnings=warnings, df_physics=df_phys)
     return result["predictions"][0]
 
 

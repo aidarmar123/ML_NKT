@@ -113,6 +113,11 @@
               </div>
               <div class="donut-legend" id="donutLegend">
                 <div class="legend-item">
+                  <span class="dot dot-critical"></span>
+                  <span class="legend-name" id="legCriticalName">Критичная зона (RBI)</span>
+                  <strong class="mono" id="legCriticalVal">—</strong>
+                </div>
+                <div class="legend-item">
                   <span class="dot dot-red"></span>
                   <span class="legend-name" id="legRedName">Красная зона</span>
                   <strong class="mono" id="legRedVal">—</strong>
@@ -159,6 +164,7 @@
               <input type="text" class="input" id="searchInput" placeholder="Поиск: скважина или месторождение..." />
               <select class="select" id="zoneFilter">
                 <option value="all">Все статусы / зоны</option>
+                <option value="critical">Критичная зона (P0 / RBI)</option>
                 <option value="red">Красная зона / Коррозия</option>
                 <option value="yellow">Жёлтая зона (внимание)</option>
                 <option value="green">Зелёная / Не зафиксирована</option>
@@ -261,27 +267,30 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Контракт ответа ML_NKT (cls + reg)</h2>
-                <span class="card-sub">Соответствует server.py + src/predict.py</span>
+                <h2>Контракт ответа ML_NKT (cls + reg + physics RBI)</h2>
+                <span class="card-sub">Соответствует server.py + src/physics.py + src/predict.py</span>
               </div>
             </div>
             <div class="form-body">
               <pre class="code-block">{
   "Cкважина": "C04_3126",
   "prob_corrosion": 0.845,
-  "pred_label": 1,
-  "threshold": 0.35,
-  "red_threshold": 0.62,
-  "risk_rank": 1,
+  "adjusted_pof_score": 0.891,
+  "physics_delta_logit": 0.45,
   "risk_zone": "red",
-  "recommendation": "Срочный осмотр НКТ / усиленное ингибирование",
+  "failure_risk_zone": "critical",
+  "cof_level": "catastrophic",
+  "risk_override_applied": true,
+  "triggered_mechanisms": [
+    { "code": "P0_H2S_SSC_CRITICAL", "priority": "P0", "summary_ru": "..." }
+  ],
+  "engineering_recommendation": "КРИТИЧЕСКИЙ ПРИОРИТЕТ ...",
   "top_factors": [
     { "feature": "Cредняя обводненность, %", "shap_value": 0.42 }
   ],
   "pred_rate_mm_yr": 2.45,
   "pred_p10_mm_yr": 1.18,
-  "pred_p90_mm_yr": 4.92,
-  "prediction_regime": "known_field"
+  "pred_p90_mm_yr": 4.92
 }</pre>
             </div>
           </div>

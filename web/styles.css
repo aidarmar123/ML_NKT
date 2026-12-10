@@ -12,6 +12,8 @@
   --text-muted: #8b9bb0;
   --accent: #3b82f6;
   --accent-hover: #2563eb;
+  --critical: #e11d48;
+  --critical-bg: rgba(225, 29, 72, 0.24);
   --red: #ef4444;
   --red-bg: rgba(239, 68, 68, 0.14);
   --yellow: #f59e0b;
@@ -31,6 +33,8 @@
   --text-muted: #64748b;
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
+  --critical: #be123c;
+  --critical-bg: rgba(190, 18, 60, 0.16);
   --red: #dc2626;
   --red-bg: rgba(220, 38, 38, 0.1);
   --yellow: #d97706;
@@ -210,6 +214,7 @@ body {
   flex: none;
 }
 
+.dot-critical { background: var(--critical); }
 .dot-red { background: var(--red); }
 .dot-warn { background: var(--yellow); }
 .dot-green { background: var(--green); }
@@ -510,6 +515,7 @@ body {
   background: var(--accent);
 }
 
+.bar-fill.fill-critical { background: var(--critical); }
 .bar-fill.fill-red { background: var(--red); }
 .bar-fill.fill-yellow { background: var(--yellow); }
 .bar-fill.fill-green { background: var(--green); }
@@ -647,6 +653,7 @@ body {
   font-weight: 600;
 }
 
+.risk-critical { color: var(--critical); }
 .risk-red { color: var(--red); }
 .risk-yellow { color: var(--yellow); }
 .risk-green { color: var(--green); }
@@ -660,6 +667,7 @@ body {
   white-space: nowrap;
 }
 
+.pill-critical { background: var(--critical); color: #fff; }
 .pill-red { background: var(--red-bg); color: var(--red); }
 .pill-yellow { background: var(--yellow-bg); color: var(--yellow); }
 .pill-green { background: var(--green-bg); color: var(--green); }
