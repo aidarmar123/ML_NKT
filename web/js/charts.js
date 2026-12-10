@@ -507,7 +507,7 @@ export function renderShapChart(container, factors) {
 
   const rowH = 26;
   const W = 500;
-  const pad = { top: 10, right: 54, bottom: 16, left: 175 };
+  const pad = { top: 10, right: 86, bottom: 16, left: 175 };
   const H = pad.top + pad.bottom + top.length * rowH;
   const plotW = W - pad.left - pad.right;
   const zeroX = pad.left + plotW / 2;
@@ -537,8 +537,10 @@ export function renderShapChart(container, factors) {
       x, y: cy - 6, width: barW, height: 12, rx: 3,
       fill: color, 'fill-opacity': 0.85, class: 'chart-bar-interactive',
     });
+    const rightLabel = f.display_value ? f.display_value : `${val >= 0 ? '+' : ''}${val.toFixed(2)}`;
     bindTooltip(rect, () => `
       <div class="tt-title">${escapeHtml(f.feature)}</div>
+      ${f.display_value ? `<div class="tt-row"><span>Показатель:</span><strong>${escapeHtml(f.display_value)}</strong></div>` : ''}
       <div class="tt-row"><span>Вклад SHAP:</span><strong>${val >= 0 ? '+' : ''}${val.toFixed(3)}</strong></div>
       <div class="tt-hint">${val >= 0 ? 'Повышает вероятность отказа' : 'Снижает вероятность отказа'}</div>
     `);
@@ -547,7 +549,7 @@ export function renderShapChart(container, factors) {
     svg.appendChild(svgEl('text', {
       x: W - 4, y: cy + 4,
       fill: color, class: 'chart-val-text mono', 'text-anchor': 'end',
-    }, `${val >= 0 ? '+' : ''}${val.toFixed(2)}`));
+    }, rightLabel));
   });
 
   container.innerHTML = '';

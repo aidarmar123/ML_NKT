@@ -254,9 +254,52 @@ def get_health_info() -> dict[str, Any]:
     }
 
 
-def parse_top_factors(explanation: str) -> list[dict[str, Any]]:
+def _format_feature_value(feature_name: str, val: Any) -> str | None:
+    if val is None or (isinstance(val, float) and not np.isfinite(val)):
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or s.lower() in EMPTY_TOKENS:
+            return None
+        return s
+
+    num = _safe_float(val)
+    if num is None:
+        return str(val).strip() or None
+
+    fl = feature_name.lower()
+    if "%" in fl or "обводн" in fl:
+        return f"{num:.1f}%"
+    if "температур" in fl or "ос" in fl or "°c" in fl or "°с" in fl:
+        return f"{num:.1f} °C"
+    if any(k in fl for k in ("so4", "cl-", "cl ", "hco3", "ca2", "mg2", "na+", "fe", "h2s", "co2", "минерал", "мг/л")):
+        return f"{num:.1f} мг/л" if abs(num) < 10 else f"{num:.0f} мг/л"
+    if "м3/сут" in fl or "м³/сут" in fl or "дебит" in fl:
+        return f"{num:.1f} м³/сут"
+    if "кг/м3" in fl or "плотност" in fl:
+        return f"{num:.0f} кг/м³"
+    if "мм" in fl or "диаметр" in fl or "толщин" in fl:
+        return f"{num:.1f} мм"
+    if fl.endswith(", м") or "глубин" in fl:
+        return f"{num:.0f} м"
+    if "атм" in fl or "давлен" in fl:
+        return f"{num:.1f} атм"
+    if abs(num) >= 100:
+        return f"{num:.0f}"
+    return f"{num:.2f}".rstrip("0").rstrip(".")
+
+
+def parse_top_factors(
+    explanation: str,
+    row_values: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     if not explanation:
         return []
+    norm_lookup: dict[str, Any] = {}
+    if row_values:
+        for k, v in row_values.items():
+            norm_lookup[str(k).strip().lower()] = v
+
     factors: list[dict[str, Any]] = []
     for part in str(explanation).split(";"):
         chunk = part.strip()
@@ -264,9 +307,27 @@ def parse_top_factors(explanation: str) -> list[dict[str, Any]]:
             continue
         match = FACTOR_RE.match(chunk)
         if match:
-            factors.append({"feature": match.group(1).strip(), "shap_value": float(match.group(2))})
+            feat = match.group(1).strip()
+            shap_val: float | None = float(match.group(2))
         else:
-            factors.append({"feature": chunk, "shap_value": None})
+            feat = chunk
+            shap_val = None
+
+        raw_val = None
+        if row_values is not None:
+            if feat in row_values:
+                raw_val = row_values[feat]
+            else:
+                raw_val = norm_lookup.get(feat.lower())
+
+        disp_val = _format_feature_value(feat, raw_val)
+        factors.append(
+            {
+                "feature": feat,
+                "shap_value": shap_val,
+                "display_value": disp_val,
+            }
+        )
     return factors
 
 
@@ -528,6 +589,11 @@ def run_inference(
         m_rate = meta.at[idx, "rate"]
         m_fact = meta.at[idx, "fact_corrosion"]
         phys = physics_assessments[pos].to_dict() if physics_assessments is not None else {}
+        row_vals = X_cls.loc[idx].to_dict()
+        if df_physics is not None and pos < len(df_physics):
+            for k, v in df_physics.iloc[pos].to_dict().items():
+                if k not in row_vals or pd.isna(row_vals[k]):
+                    row_vals[k] = v
 
         pred_rate = None
         pred_p10 = None
@@ -553,7 +619,7 @@ def run_inference(
                 "risk_zone": zone,
                 "recommendation": RECOMMENDATIONS.get(zone, "Требуется оценка специалиста"),
                 "top_features_explanation": explanation,
-                "top_factors": parse_top_factors(explanation),
+                "top_factors": parse_top_factors(explanation, row_vals),
                 **phys,
                 "pred_rate_mm_yr": pred_rate,
                 "pred_p10_mm_yr": pred_p10,

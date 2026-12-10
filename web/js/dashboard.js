@@ -908,8 +908,13 @@ function renderFactorChipsHtml(factors, rawExplanation) {
     return `<div class="factor-chips">${factors.map(f => {
       const val = f.shap_value;
       const cls = val === null || val === undefined ? '' : (val >= 0 ? 'pos' : 'neg');
-      const valStr = val === null || val === undefined ? '' : ` <b class="mono">${val >= 0 ? '+' : ''}${val.toFixed(3)}</b>`;
-      return `<span class="factor-chip ${cls}">${escapeHtml(f.feature)}${valStr}</span>`;
+      const valStr = f.display_value
+        ? `: <b class="mono">${escapeHtml(f.display_value)}</b>`
+        : (val === null || val === undefined ? '' : ` <b class="mono">${val >= 0 ? '+' : ''}${val.toFixed(3)}</b>`);
+      const tip = val !== null && val !== undefined
+        ? `Вклад SHAP: ${val >= 0 ? '+' : ''}${val.toFixed(3)} (${val >= 0 ? 'повышает риск' : 'снижает риск'})`
+        : '';
+      return `<span class="factor-chip ${cls}" title="${escapeHtml(tip)}">${escapeHtml(f.feature)}${valStr}</span>`;
     }).join('')}</div>`;
   }
   return `<p>${escapeHtml(rawExplanation || '—')}</p>`;
