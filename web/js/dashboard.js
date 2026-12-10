@@ -2,6 +2,13 @@
 
 import { apiFetch } from './api.js';
 import { getCurrentUser } from './auth.js';
+import {
+  renderProbabilityHistogram,
+  renderRateIntervalChart,
+  renderRiskMatrixScatter,
+  renderRunsTrendChart,
+  renderShapChart,
+} from './charts.js';
 
 const $ = id => document.getElementById(id);
 
@@ -18,6 +25,8 @@ export const state = {
   uploadedBy: '',
   hasRegression: false,
   elapsedMs: null,
+  threshold: null,
+  redThreshold: null,
   server: {
     online: false,
     modelLoaded: false,
@@ -163,6 +172,8 @@ export function applyRunPayload(payload, fallbackFilename = '') {
   state.uploadedBy = payload.uploaded_by || '';
   state.hasRegression = Boolean(payload.reg_model_loaded);
   state.elapsedMs = payload.elapsed_ms ?? null;
+  state.threshold = payload.threshold ?? null;
+  state.redThreshold = payload.red_threshold ?? null;
   state.page = 1;
 
   state.rows = payload.predictions.map((rec, idx) => {
@@ -229,6 +240,7 @@ export async function loadRunsHistory() {
   try {
     const data = await apiFetch('/api/runs/history');
     const runs = data.runs || [];
+    renderRunsTrendChart($('runsTrendChart'), runs);
     if (!runs.length) {
       tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">История расчётов пока пуста</td></tr>';
       return;
@@ -408,62 +420,60 @@ function renderFieldBars(containerId, limit) {
   }).join('');
 }
 
-function renderTopWellsBars() {
-  const container = $('topWellsBars');
-  if (!state.rows.length) {
-    container.innerHTML = '<div class="empty-mini">Нет загруженных данных</div>';
-    return;
-  }
-  const top = [...state.rows]
-    .map(row => ({ row, m: getRowMetrics(row) }))
-    .filter(x => x.m.riskPct !== null)
-    .sort((a, b) => (b.m.riskPct ?? -1) - (a.m.riskPct ?? -1))
-    .slice(0, 10);
-
-  container.innerHTML = top.map(({ row, m }) => `
-    <div class="bar-row">
-      <span class="bar-label mono">${escapeHtml(row.well)}</span>
-      <div class="bar-track"><div class="bar-fill ${m.fillClass}" style="width: ${Math.min(100, m.riskPct)}%"></div></div>
-      <span class="bar-val mono">${m.riskPct}%</span>
-    </div>
-  `).join('');
+function buildChartItems() {
+  return state.rows.map(row => {
+    const m = getRowMetrics(row);
+    return {
+      index: row.index,
+      well: row.well,
+      field: row.field,
+      depth: row.depth,
+      riskPct: m.riskPct,
+      zone: m.zone,
+      displayRate: m.displayRate,
+      isRatePredicted: m.isRatePredicted,
+      predP10: m.predP10,
+      predP90: m.predP90,
+      topFactors: m.topFactors,
+    };
+  });
 }
 
-function renderTopFactorsBars() {
-  const container = $('topFactorsBars');
-  if (!state.rows.length) {
-    container.innerHTML = '<div class="empty-mini">Нет загруженных данных</div>';
-    return;
-  }
+function renderGlobalShapChart(items) {
+  const sums = new Map();
   const counts = new Map();
-  let totalRedYellow = 0;
-  state.rows.forEach(row => {
-    const m = getRowMetrics(row);
-    if (m.zone !== 'red' && m.zone !== 'yellow') return;
-    totalRedYellow += 1;
-    (m.topFactors || []).forEach(f => {
-      if (f.shap_value !== null && f.shap_value <= 0) return;
+  items.forEach(item => {
+    (item.topFactors || []).forEach(f => {
+      if (f.shap_value === null || f.shap_value === undefined) return;
+      sums.set(f.feature, (sums.get(f.feature) || 0) + f.shap_value);
       counts.set(f.feature, (counts.get(f.feature) || 0) + 1);
     });
   });
 
-  if (!counts.size || !totalRedYellow) {
-    container.innerHTML = '<div class="empty-mini">Нет положительных SHAP-факторов для отображения</div>';
-    return;
-  }
+  const aggregated = [...sums.entries()].map(([feature, sum]) => ({
+    feature,
+    shap_value: sum / (counts.get(feature) || 1),
+  }));
 
-  const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
-  const maxVal = sorted[0][1] || 1;
-  container.innerHTML = sorted.map(([feat, cnt]) => {
-    const pct = Math.round((cnt / maxVal) * 100);
-    return `
-      <div class="bar-row">
-        <span class="bar-label" title="${escapeHtml(feat)}">${escapeHtml(feat)}</span>
-        <div class="bar-track"><div class="bar-fill fill-red" style="width: ${pct}%"></div></div>
-        <span class="bar-val mono">${cnt} скв.</span>
-      </div>
-    `;
-  }).join('');
+  renderShapChart($('globalShapChart'), aggregated);
+}
+
+function renderAllCharts() {
+  const items = buildChartItems();
+  const thr = state.threshold ?? state.server.threshold;
+  const redThr = state.redThreshold ?? state.server.redThreshold;
+
+  renderProbabilityHistogram($('probHistogramChart'), items, thr, redThr);
+
+  const scatterSub = $('scatterSub');
+  if (scatterSub) {
+    scatterSub.textContent = state.hasRegression
+      ? 'Вероятность отказа (%) × Скорость коррозии (мм/год)'
+      : 'Вероятность отказа (%) × Глубина скважины (м)';
+  }
+  renderRiskMatrixScatter($('riskMatrixChart'), items, state.hasRegression, openWellModal);
+  renderRateIntervalChart($('rateIntervalChart'), items, openWellModal);
+  renderGlobalShapChart(items);
 }
 
 function getFilteredSortedRows() {
@@ -621,11 +631,13 @@ export function openWellModal(rowIndex) {
     </div>
     <div class="detail-explanation">
       <span>Ключевые факторы риска (SHAP)</span>
-      ${renderFactorChipsHtml(m.topFactors, m.explanation)}
+      <div class="modal-shap-wrap" id="modalShapChart"></div>
+      <div style="margin-top: 8px;">${renderFactorChipsHtml(m.topFactors, m.explanation)}</div>
     </div>
     ${rateExplHtml}
     <div class="rec-box"><span>Рекомендация по зоне</span><strong>${escapeHtml(m.recommendation)}</strong></div>
   `;
+  renderShapChart($('modalShapChart'), m.topFactors);
   $('wellModal').classList.add('open');
 }
 
@@ -667,9 +679,7 @@ export function exportFilteredCSV() {
 export function renderAll() {
   renderStatus();
   renderKPIsAndDonut();
-  renderFieldBars('fieldMiniBars', 5);
+  renderAllCharts();
   renderFieldBars('allFieldsBars', 20);
-  renderTopWellsBars();
-  renderTopFactorsBars();
   renderTable();
 }

@@ -184,12 +184,13 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Топ-5 месторождений по риску</h2>
-                <span class="card-sub">Доля скважин в красной зоне</span>
+                <h2>Распределение вероятностей отказа</h2>
+                <span class="card-sub">Гистограмма риска (0–100%) с порогами модели</span>
               </div>
+              <span class="badge">SAP / ML</span>
             </div>
-            <div class="bars-container" id="fieldMiniBars">
-              <div class="empty-mini">Загрузите CSV или XLSX для расчёта по месторождениям</div>
+            <div class="chart-box" id="probHistogramChart">
+              <div class="empty-mini">Загрузите файл для построения распределения вероятностей</div>
             </div>
           </div>
         </div>
@@ -253,11 +254,12 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Топ-10 скважин с максимальным риском</h2>
-                <span class="card-sub">Приоритетный список на проверку НКТ</span>
+                <h2>Матрица рисков отказа</h2>
+                <span class="card-sub" id="scatterSub">Вероятность отказа (%) × Скорость коррозии (мм/год)</span>
               </div>
+              <span class="badge">Клик по точке → карточка</span>
             </div>
-            <div class="bars-container" id="topWellsBars">
+            <div class="chart-box" id="riskMatrixChart">
               <div class="empty-mini">Нет загруженных данных</div>
             </div>
           </div>
@@ -265,17 +267,31 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Ключевые факторы коррозии по фонду (SHAP)</h2>
-                <span class="card-sub">Частота влияния факторов на высокий риск</span>
+                <h2>Прогноз скорости коррозии (p10–p90)</h2>
+                <span class="card-sub">Топ-10 скважин с доверительным интервалом</span>
               </div>
+              <span class="badge">Range Chart</span>
             </div>
-            <div class="bars-container" id="topFactorsBars">
+            <div class="chart-box" id="rateIntervalChart">
               <div class="empty-mini">Нет загруженных данных</div>
             </div>
           </div>
         </div>
 
         <div class="analytics-grid" style="margin-top: 16px;">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Влияние факторов на отказ (SHAP)</h2>
+                <span class="card-sub">Средний вклад признаков в повышение/снижение риска</span>
+              </div>
+              <span class="badge">SHAP</span>
+            </div>
+            <div class="chart-box" id="globalShapChart">
+              <div class="empty-mini">Нет загруженных данных</div>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-head">
               <div>
@@ -287,12 +303,27 @@
               <div class="empty-mini">Нет загруженных данных</div>
             </div>
           </div>
+        </div>
+
+        <div class="analytics-grid" style="margin-top: 16px;">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Динамика зон риска по расчётам</h2>
+                <span class="card-sub">Изменение красной и жёлтой зон (из БД SQLite)</span>
+              </div>
+              <span class="badge">Тренд</span>
+            </div>
+            <div class="chart-box" id="runsTrendChart">
+              <div class="empty-mini">Загрузите минимум 2 расчёта для отображения тренда</div>
+            </div>
+          </div>
 
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>История последних расчётов</h2>
-                <span class="card-sub">Журнал загрузок и прогонов модели ML_NKT</span>
+                <h2>Журнал последних расчётов</h2>
+                <span class="card-sub">История загрузок и прогонов модели ML_NKT</span>
               </div>
             </div>
             <div class="table-wrap">

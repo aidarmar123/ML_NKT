@@ -1268,3 +1268,119 @@ body {
 .compact-table {
   min-width: 0 !important;
 }
+
+/* ==========================================================================
+   SAP-Style Interactive SVG Charts & Tooltips
+   ========================================================================== */
+
+.chart-box {
+  padding: 14px 18px 16px;
+  min-height: 200px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sap-chart-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+.chart-grid-line {
+  stroke: var(--border);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
+.chart-axis-text {
+  fill: var(--text-muted);
+  font-size: 10.5px;
+  font-family: 'Inter', sans-serif;
+}
+
+.chart-axis-caption {
+  fill: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: 'Inter', sans-serif;
+}
+
+.chart-val-text {
+  fill: var(--text);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.chart-marker-text {
+  font-size: 10px;
+  font-weight: 600;
+  font-family: 'Inter', sans-serif;
+}
+
+.chart-bar-interactive {
+  cursor: pointer;
+  transition: opacity 0.12s ease;
+}
+
+.chart-bar-interactive:hover {
+  opacity: 0.78;
+}
+
+.chart-dot-interactive {
+  cursor: pointer;
+  transition: r 0.12s ease, opacity 0.12s ease;
+}
+
+.chart-dot-interactive:hover {
+  opacity: 1;
+  stroke: var(--text);
+  stroke-width: 2;
+}
+
+.chart-tooltip {
+  position: fixed;
+  z-index: 200;
+  pointer-events: none;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  box-shadow: var(--shadow);
+  min-width: 185px;
+  max-width: 280px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.chart-tooltip .tt-title {
+  font-weight: 700;
+  margin-bottom: 6px;
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 4px;
+}
+
+.chart-tooltip .tt-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 3px 0;
+  font-size: 11.5px;
+}
+
+.chart-tooltip .tt-row span {
+  color: var(--text-muted);
+}
+
+.chart-tooltip .tt-hint {
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: var(--accent);
+}
+
+.modal-shap-wrap {
+  margin-top: 6px;
+}
