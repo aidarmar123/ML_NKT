@@ -61,6 +61,16 @@ R_COMPACT_FEATURES: tuple[str, ...] = (
     CO2_MOL,
     *R_COMPACT_DERIVED,
 )
+# Pruned 7-feature physical core for small-N (N=114) stability and unseen-field (LOFO) transfer.
+R_TOP7_FEATURES: tuple[str, ...] = (
+    "dp_wellbore",
+    P_RES,
+    P_WH,
+    PUMP_DEPTH,
+    TEMP,
+    PH,
+    CL,
+)
 ALL_DERIVED: frozenset[str] = frozenset((*R1_EXT_DERIVED, *R_COMPACT_DERIVED))
 
 LOG1P_REG_FEATURES: frozenset[str] = frozenset(
@@ -83,6 +93,8 @@ def resolve_feature_set(feature_set: str | tuple[str, ...]) -> tuple[str, ...]:
         return R1_WITH_ZEROS_FEATURES
     if feature_set == "R_compact":
         return R_COMPACT_FEATURES
+    if feature_set == "R_top7":
+        return R_TOP7_FEATURES
     raise ValueError(f"Unknown regression feature set: {feature_set}")
 
 

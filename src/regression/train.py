@@ -170,21 +170,28 @@ def _r2_composite_score(
     r2_log: float | None,
     r2_trim: float | None,
     mae: float | None,
+    lofo_r2_log: float | None = None,
 ) -> float:
-    """R2-primary composite score balancing raw R2, log R2, trimmed R2 (y<=25), and MAE."""
+    """Outlier-resilient R2 composite score (R2_log primary + trimmed R2 + raw R2 + LOFO transfer)."""
     r2 = float(r2_raw) if r2_raw is not None else -999.0
     r2l = float(r2_log) if r2_log is not None else -999.0
     r2t = float(r2_trim) if r2_trim is not None else r2
     m = float(mae) if mae is not None else 999.0
-    return float(1.0 * r2 + 0.45 * r2l + 0.35 * r2t - 0.03 * m)
+    lofo_term = 0.25 * float(lofo_r2_log) if lofo_r2_log is not None else 0.0
+    return float(0.45 * r2 + 1.00 * r2l + 0.45 * r2t + lofo_term - 0.03 * m)
 
 
 def _rank_key_reg(rec: dict[str, Any]) -> tuple[float, float, float]:
-    """Rank candidates primarily by raw R2 + stability (R2_log, R2<=25, MAE)."""
+    """Rank candidates by R2_log-anchored composite score including LOFO transfer."""
+    lofo_r2l = rec.get("lofo", {}).get("overall", {}).get("r2_log")
     score = _r2_composite_score(
-        rec["cv_r2_mean"], rec["cv_r2_log_mean"], rec.get("cv_r2_trimmed_mean"), rec["cv_mae_mean"]
+        rec["cv_r2_mean"],
+        rec["cv_r2_log_mean"],
+        rec.get("cv_r2_trimmed_mean"),
+        rec["cv_mae_mean"],
+        lofo_r2_log=lofo_r2l,
     )
-    return (-score, -float(rec["cv_r2_mean"] or -999.0), rec["lofo"]["overall"]["mae"])
+    return (-score, -float(rec["cv_r2_log_mean"] or -999.0), rec["lofo"]["overall"]["mae"])
 
 
 def _run_level1_regression(
@@ -235,18 +242,23 @@ def _run_level1_regression(
     for md, msl, tt in product(rf_g["max_depth"], rf_g["min_samples_leaf"], rf_g["target_transform"]):
         track_a_tasks.append(("rf", "R_compact", {"max_depth": md, "min_samples_leaf": msl, "target_transform": tt, "train_cap": 25.0}))
     et_g = config["et_grid"]
-    for md, msl, tt in product(et_g["max_depth"], et_g["min_samples_leaf"], et_g["target_transform"]):
-        track_a_tasks.append(("et", "R_compact", {"max_depth": md, "min_samples_leaf": msl, "target_transform": tt, "train_cap": 25.0}))
-    cb_g = config["catboost_rmse_grid"]
-    for d, it, lr, l2, tt in product(
-        cb_g["depth"], cb_g["iterations"], cb_g["learning_rate"], cb_g["l2_leaf_reg"], cb_g["target_transform"]
-    ):
-        track_a_tasks.append(
-            ("catboost_rmse", "R_compact", {"depth": d, "iterations": it, "learning_rate": lr, "l2_leaf_reg": l2, "target_transform": tt, "train_cap": 25.0})
-        )
-    # Track A heterogeneous ensembles (ET + RF + CatBoost_RMSE [+ optional Ridge])
+    tree_feature_sets = [fs for fs in config.get("track_a_feature_sets", ["R_compact", "R_top7"]) if fs in ("R_compact", "R_top7")] or ["R_compact"]
+    for fs_t in tree_feature_sets:
+        for md, msl, tt in product(et_g["max_depth"], et_g["min_samples_leaf"], et_g["target_transform"]):
+            track_a_tasks.append(("et", fs_t, {"max_depth": md, "min_samples_leaf": msl, "target_transform": tt, "train_cap": 25.0}))
+        cb_g = config["catboost_rmse_grid"]
+        for d, it, lr, l2, tt in product(
+            cb_g["depth"], cb_g["iterations"], cb_g["learning_rate"], cb_g["l2_leaf_reg"], cb_g["target_transform"]
+        ):
+            track_a_tasks.append(
+                ("catboost_rmse", fs_t, {"depth": d, "iterations": it, "learning_rate": lr, "l2_leaf_reg": l2, "target_transform": tt, "train_cap": 25.0})
+            )
+    # Track A heterogeneous ensembles (R_compact sqrt + R_top7 log geometric ET+CatBoost)
     for inc_r in (False, True):
-        track_a_tasks.append(("track_a_ens", "R_compact", {"train_cap": 25.0, "include_ridge": inc_r}))
+        track_a_tasks.append(("track_a_ens", "R_compact", {"train_cap": 25.0, "include_ridge": inc_r, "target_transform": "sqrt", "blend_mode": "arith"}))
+    if "R_top7" in tree_feature_sets:
+        for cap_a in (None, 25.0):
+            track_a_tasks.append(("track_a_ens", "R_top7", {"train_cap": cap_a, "include_ridge": False, "target_transform": "log", "blend_mode": "geom"}))
 
     print(f"[Level 1] Running Track A (env-only) 5x5 CV + LOFO ({len(track_a_tasks)} configs)...", flush=True)
     track_a_all = Parallel(n_jobs=n_jobs)(
@@ -428,24 +440,39 @@ def _run_level1_regression(
     resid_all.sort(key=_rank_key_reg)
     best_resid = resid_all[0]
 
-    # Hybrid: blend best Track B (hier_resid) with Track A env-only ensemble
-    hybrid_weights = list(config.get("hybrid_weights", [0.75, 0.65]))
-    hybrid_tasks = [
-        {
-            "eb_params": best_resid["params"],
-            "env_feature_set": "R_compact",
-            "env_train_cap": 25.0,
-            "env_include_ridge": False,
-            "w_eb": float(w),
-        }
-        for w in hybrid_weights
-    ]
-    print(f"[Level 1] Running Track B Hybrid (HierEB+Resid + TrackA EnvEns, {len(hybrid_tasks)} configs)...", flush=True)
+    # Hybrid: blend clean Track B (best_eb) and (best_resid) with compact Track A log/sqrt ensembles
+    hybrid_weights = list(config.get("hybrid_weights", [0.50, 0.60, 0.70]))
+    hybrid_tasks: list[dict[str, Any]] = []
+    for w in hybrid_weights:
+        # v3 clean geometric hybrid: HierEB(log, cap=25) + TrackA(log, R_top7 ET+CatBoost)
+        hybrid_tasks.append(
+            {
+                "eb_params": best_eb["params"],
+                "env_feature_set": "R_top7",
+                "env_train_cap": None,
+                "env_include_ridge": False,
+                "env_target_transform": "log",
+                "blend_mode": "geom",
+                "w_eb": float(w),
+            }
+        )
+        hybrid_tasks.append(
+            {
+                "eb_params": best_resid["params"],
+                "env_feature_set": "R_compact",
+                "env_train_cap": 25.0,
+                "env_include_ridge": False,
+                "env_target_transform": "sqrt",
+                "blend_mode": "arith",
+                "w_eb": float(w),
+            }
+        )
+    print(f"[Level 1] Running Track B Hybrid (HierEB + TrackA EnvEns, {len(hybrid_tasks)} configs)...", flush=True)
     hybrid_all = Parallel(n_jobs=n_jobs)(
         delayed(_evaluate_reg_candidate)(
             "Track B",
             "hybrid_eb_env",
-            f"hybrid({p['w_eb']:.2f}*EB+{1.0-p['w_eb']:.2f}*Env)",
+            f"hybrid({p['w_eb']:.2f}*EB+{1.0-p['w_eb']:.2f}*{p['env_feature_set']},{p['blend_mode']})",
             p,
             X_train,
             y_train,
@@ -834,8 +861,13 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
         )
         label = f"{rec['track']}: {rec['family']} ({rec['feature_set']})"
         fitted_iv[key] = iv_est
+        lofo_r2l = rec.get("lofo", {}).get("overall", {}).get("r2_log")
         cv_score = _r2_composite_score(
-            rec["cv_r2_mean"], rec["cv_r2_log_mean"], rec.get("cv_r2_trimmed_mean"), rec["cv_mae_mean"]
+            rec["cv_r2_mean"],
+            rec["cv_r2_log_mean"],
+            rec.get("cv_r2_trimmed_mean"),
+            rec["cv_mae_mean"],
+            lofo_r2_log=lofo_r2l,
         )
         val_score = _r2_composite_score(m_val["r2"], m_val["r2_log"], val_r2_trim, m_val["mae"])
         level2_finalists[key] = {
@@ -858,8 +890,8 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
             "ci95": ci,
             "regimes_val": regimes,
             "explanations_val": explanations,
-            # R2-primary selection score (higher weight on 5x5 CV due to N_val=26 variance)
-            "selection_score": float(0.65 * cv_score + 0.35 * val_score),
+            # Higher weight on 5x5 CV + LOFO (0.75) vs small N_val=26 (0.25) to avoid Val-outlier overfitting.
+            "selection_score": float(0.75 * cv_score + 0.25 * val_score),
         }
 
     # Pick Track B winner (must beat Dummy median on LOFO MAE) and Track A reference

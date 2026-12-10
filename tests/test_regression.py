@@ -149,11 +149,16 @@ def fitted_reg_models(reg_train_val):
         "et_compact": make_et_reg("R_compact", n_estimators=60, max_depth=6, random_seed=42),
         "catboost_rmse": make_catboost_reg("R_compact", depth=2, iterations=80, learning_rate=0.05, l2_leaf_reg=10.0, loss_function="RMSE", target_transform="sqrt", train_cap=25.0, include_esp=True, random_seed=42),
         "track_a_ens": make_track_a_ensemble("R_compact", train_cap=25.0, include_ridge=True, random_seed=42),
+        "track_a_top7": make_track_a_ensemble("R_top7", train_cap=None, target_transform="log", blend_mode="geom", random_seed=42),
         "hier_eb": make_hierarchical_eb(m_field=2.0, m_do=1.0, m_plast=2.0, stat="mean", target_transform="sqrt", train_cap=25.0),
         "hier_resid": make_hierarchical_eb(m_field=2.0, m_do=1.0, m_plast=2.0, stat="mean", target_transform="sqrt", train_cap=25.0, residual_features=(CL,), residual_model="ridge", residual_alpha=20.0),
         "hybrid": make_hybrid_reg(
-            eb_params=dict(m_field=2.0, m_do=1.0, m_plast=2.0, stat="mean", target_transform="sqrt", train_cap=25.0, residual_features=(CL,), residual_model="ridge", residual_alpha=20.0),
-            w_eb=0.75,
+            eb_params=dict(m_field=1.0, m_do=1.0, m_plast=1.5, stat="mean", target_transform="log", train_cap=25.0),
+            env_feature_set="R_top7",
+            env_train_cap=None,
+            env_target_transform="log",
+            blend_mode="geom",
+            w_eb=0.50,
             random_seed=42,
         ),
     }
@@ -167,7 +172,7 @@ def test_no_formula_or_diameter_leakage(reg_train_val):
     X_tr, y_tr, _, X_va, _, _ = reg_train_val
     assert not (FORBIDDEN_REGRESSION_COLUMNS & set(X_tr.columns))
 
-    for fs in ("R1_ext", "R_compact"):
+    for fs in ("R1_ext", "R_compact", "R_top7"):
         fb = RegressionFeatureBuilder(feature_set=fs).fit(X_tr, y_tr)
         X_a = fb.transform(X_va)
         assert DO not in X_a.columns and FIELD not in X_a.columns and PLAST not in X_a.columns

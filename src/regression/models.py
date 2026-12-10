@@ -145,10 +145,11 @@ class LogTargetRegressor(TargetTransformRegressor):
 
 
 class TrackAEnsembleRegressor(BaseEstimator, RegressorMixin):
-    """Weighted ensemble of diverse Track A (env-only) regressors."""
+    """Weighted ensemble of diverse Track A (env-only) regressors (arithmetic or geometric)."""
 
-    def __init__(self, members: list[tuple[str, Any, float]]):
+    def __init__(self, members: list[tuple[str, Any, float]], blend_mode: str = "arith"):
         self.members = members
+        self.blend_mode = blend_mode
 
     def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray):
         self.fitted_members_: list[tuple[str, Any, float]] = []
@@ -159,6 +160,12 @@ class TrackAEnsembleRegressor(BaseEstimator, RegressorMixin):
         return self
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
+        if self.blend_mode == "geom":
+            log_pred = np.zeros(len(X), dtype=float)
+            for _, est, w in self.fitted_members_:
+                p = np.maximum(np.asarray(est.predict(X), dtype=float), 0.1)
+                log_pred += w * np.log(p)
+            return np.clip(np.exp(log_pred), 0.1, 150.0)
         pred = np.zeros(len(X), dtype=float)
         for _, est, w in self.fitted_members_:
             pred += w * np.asarray(est.predict(X), dtype=float)
@@ -407,10 +414,17 @@ class HierarchicalEBRegressor(BaseEstimator, RegressorMixin):
 class HybridEBEnvRegressor(BaseEstimator, RegressorMixin):
     """Weighted blend of Track B HierarchicalEBRegressor and Track A env-only ensemble."""
 
-    def __init__(self, eb_estimator: HierarchicalEBRegressor, env_estimator: Any, w_eb: float = 0.75):
+    def __init__(
+        self,
+        eb_estimator: HierarchicalEBRegressor,
+        env_estimator: Any,
+        w_eb: float = 0.75,
+        blend_mode: str = "arith",
+    ):
         self.eb_estimator = eb_estimator
         self.env_estimator = env_estimator
         self.w_eb = float(w_eb)
+        self.blend_mode = blend_mode
 
     def fit(self, X: pd.DataFrame, y: pd.Series | np.ndarray):
         self.eb_ = copy.deepcopy(self.eb_estimator).fit(X, y)
@@ -419,8 +433,15 @@ class HybridEBEnvRegressor(BaseEstimator, RegressorMixin):
 
     def predict_with_details(self, X: pd.DataFrame) -> tuple[np.ndarray, list[str], list[str]]:
         p_eb, regimes, eb_exps = self.eb_.predict_with_details(X)
-        p_env = np.asarray(self.env_.predict(X), dtype=float)
-        y_pred = np.clip(self.w_eb * p_eb + (1.0 - self.w_eb) * p_env, 0.1, 150.0)
+        p_env = np.maximum(np.asarray(self.env_.predict(X), dtype=float), 0.1)
+        if self.blend_mode == "geom":
+            y_pred = np.clip(
+                np.exp(self.w_eb * np.log(np.maximum(p_eb, 0.1)) + (1.0 - self.w_eb) * np.log(p_env)),
+                0.1,
+                150.0,
+            )
+        else:
+            y_pred = np.clip(self.w_eb * p_eb + (1.0 - self.w_eb) * p_env, 0.1, 150.0)
         explanations = [
             f"{exp}; среда={pe:.2f} (вес {1.0 - self.w_eb:.0%})"
             for exp, pe in zip(eb_exps, p_env)
@@ -681,9 +702,45 @@ def make_track_a_ensemble(
     feature_set: str = "R_compact",
     train_cap: float | None = 25.0,
     include_ridge: bool = False,
+    target_transform: str = "sqrt",
+    blend_mode: str = "arith",
     random_seed: int = 42,
 ) -> TrackAEnsembleRegressor:
-    members: list[tuple[str, Any, float]] = [
+    if feature_set == "R_top7" and target_transform == "log":
+        members: list[tuple[str, Any, float]] = [
+            (
+                "et",
+                make_et_reg(
+                    feature_set=feature_set,
+                    n_estimators=200,
+                    max_depth=6,
+                    min_samples_leaf=3,
+                    max_features=0.7,
+                    target_transform="log",
+                    train_cap=train_cap,
+                    random_seed=random_seed,
+                ),
+                0.50,
+            ),
+            (
+                "cb_rmse",
+                make_catboost_reg(
+                    feature_set=feature_set,
+                    depth=3,
+                    iterations=150,
+                    learning_rate=0.03,
+                    l2_leaf_reg=15.0,
+                    loss_function="RMSE",
+                    target_transform="log",
+                    train_cap=train_cap,
+                    random_seed=random_seed,
+                ),
+                0.50,
+            ),
+        ]
+        return TrackAEnsembleRegressor(members=members, blend_mode=blend_mode)
+
+    members = [
         (
             "et",
             make_et_reg(
@@ -691,7 +748,7 @@ def make_track_a_ensemble(
                 max_depth=6,
                 min_samples_leaf=3,
                 max_features=0.7,
-                target_transform="sqrt",
+                target_transform=target_transform,
                 train_cap=train_cap,
                 random_seed=random_seed,
             ),
@@ -704,7 +761,7 @@ def make_track_a_ensemble(
                 max_depth=5,
                 min_samples_leaf=4,
                 max_features="sqrt",
-                target_transform="sqrt",
+                target_transform=target_transform,
                 train_cap=train_cap,
                 random_seed=random_seed,
             ),
@@ -719,7 +776,7 @@ def make_track_a_ensemble(
                 learning_rate=0.03,
                 l2_leaf_reg=10.0,
                 loss_function="RMSE",
-                target_transform="sqrt",
+                target_transform=target_transform,
                 train_cap=train_cap,
                 random_seed=random_seed,
             ),
@@ -733,13 +790,13 @@ def make_track_a_ensemble(
                 make_ridge_reg(
                     feature_set=feature_set,
                     alpha=50.0,
-                    target_transform="raw",
+                    target_transform="log" if target_transform == "log" else "raw",
                     train_cap=train_cap,
                 ),
                 0.20,
             )
         )
-    return TrackAEnsembleRegressor(members=members)
+    return TrackAEnsembleRegressor(members=members, blend_mode=blend_mode)
 
 
 def make_hierarchical_eb(
@@ -775,6 +832,8 @@ def make_hybrid_reg(
     env_feature_set: str = "R_compact",
     env_train_cap: float | None = 25.0,
     env_include_ridge: bool = False,
+    env_target_transform: str = "sqrt",
+    blend_mode: str = "arith",
     w_eb: float = 0.75,
     random_seed: int = 42,
 ) -> HybridEBEnvRegressor:
@@ -783,9 +842,11 @@ def make_hybrid_reg(
         feature_set=env_feature_set,
         train_cap=env_train_cap,
         include_ridge=env_include_ridge,
+        target_transform=env_target_transform,
+        blend_mode=blend_mode,
         random_seed=random_seed,
     )
-    return HybridEBEnvRegressor(eb_estimator=eb, env_estimator=env, w_eb=w_eb)
+    return HybridEBEnvRegressor(eb_estimator=eb, env_estimator=env, w_eb=w_eb, blend_mode=blend_mode)
 
 
 def build_reg_model_from_spec(
