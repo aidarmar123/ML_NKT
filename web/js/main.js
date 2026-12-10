@@ -1,0 +1,205 @@
+/** Application bootstrap, navigation, drag-and-drop, and theme handling. */
+
+import { apiFetch } from './api.js';
+import {
+  applyRolePermissions,
+  getCurrentUser,
+  initUsersAdminHandlers,
+  loadUsersTable,
+  login,
+  logout,
+  restoreSession,
+} from './auth.js';
+import {
+  checkServerHealth,
+  exportFilteredCSV,
+  loadLatestRun,
+  loadRunsHistory,
+  openWellModal,
+  renderAll,
+  renderTable,
+  showValidationBanner,
+  state,
+  uploadFile,
+} from './dashboard.js';
+
+const $ = id => document.getElementById(id);
+
+const PAGE_TITLES = {
+  overview: 'Обзор и реестр скважин',
+  analytics: 'Подробная статистика по фонду',
+  users: 'Управление пользователями',
+};
+
+function switchView(viewId) {
+  document.querySelectorAll('.nav-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.view === viewId);
+  });
+  document.querySelectorAll('.view').forEach(v => {
+    v.classList.toggle('active', v.id === `view-${viewId}`);
+  });
+  $('pageTitle').textContent = PAGE_TITLES[viewId] || 'КоррАналитика';
+
+  if (viewId === 'analytics') loadRunsHistory();
+  if (viewId === 'users') loadUsersTable();
+}
+
+async function enterApp(user) {
+  applyRolePermissions(user);
+  $('loginScreen').hidden = true;
+  $('appShell').hidden = false;
+  switchView('overview');
+  renderAll();
+  await checkServerHealth();
+  await loadLatestRun();
+  await loadRunsHistory();
+}
+
+function showLoginScreen() {
+  $('appShell').hidden = true;
+  $('loginScreen').hidden = false;
+  $('loginError').hidden = true;
+  $('loginPassword').value = '';
+}
+
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  localStorage.setItem('theme', theme);
+  $('themeToggle').textContent = theme === 'dark' ? '☀ Светлая' : '☾ Тёмная';
+}
+
+/* ---------- Init Events ---------- */
+
+applyTheme(localStorage.getItem('theme') || 'dark');
+$('themeToggle').addEventListener('click', () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
+});
+
+$('loginForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  $('loginError').hidden = true;
+  try {
+    const user = await login($('loginUsername').value.trim(), $('loginPassword').value);
+    await enterApp(user);
+  } catch (err) {
+    $('loginError').textContent = err.message;
+    $('loginError').hidden = false;
+  }
+});
+
+document.querySelectorAll('[data-quick-user]').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    $('loginUsername').value = btn.dataset.quickUser;
+    $('loginPassword').value = btn.dataset.quickPass;
+    $('loginError').hidden = true;
+    try {
+      const user = await login(btn.dataset.quickUser, btn.dataset.quickPass);
+      await enterApp(user);
+    } catch (err) {
+      $('loginError').textContent = err.message;
+      $('loginError').hidden = false;
+    }
+  });
+});
+
+$('logoutBtn').addEventListener('click', async () => {
+  await logout();
+  showLoginScreen();
+});
+
+$('mainNav').addEventListener('click', e => {
+  const btn = e.target.closest('.nav-btn');
+  if (!btn || btn.hidden) return;
+  switchView(btn.dataset.view);
+});
+
+$('quickReloadModelBtn').addEventListener('click', async () => {
+  try {
+    await apiFetch('/reload-model', { method: 'POST' });
+    await checkServerHealth();
+    showValidationBanner('warn', 'Модели ML_NKT перезагружены.');
+  } catch (err) {
+    showValidationBanner('error', err.message);
+  }
+});
+
+$('fileInput').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    await uploadFile(file);
+  } catch (err) {
+    showValidationBanner('error', err.message);
+  }
+  e.target.value = '';
+});
+
+// Drag-and-drop upload for admin & engineer
+const dropZone = $('dropZone');
+dropZone.addEventListener('dragover', e => {
+  const user = getCurrentUser();
+  if (!user || !['admin', 'engineer'].includes(user.role)) return;
+  e.preventDefault();
+  dropZone.classList.add('drag-over');
+});
+dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
+dropZone.addEventListener('drop', async e => {
+  dropZone.classList.remove('drag-over');
+  const user = getCurrentUser();
+  if (!user || !['admin', 'engineer'].includes(user.role)) return;
+  e.preventDefault();
+  const file = e.dataTransfer?.files?.[0];
+  if (!file) return;
+  try {
+    await uploadFile(file);
+  } catch (err) {
+    showValidationBanner('error', err.message);
+  }
+});
+
+$('validationClose').addEventListener('click', () => showValidationBanner(null, ''));
+$('searchInput').addEventListener('input', () => { state.page = 1; renderTable(); });
+$('zoneFilter').addEventListener('change', () => { state.page = 1; renderTable(); });
+$('fieldFilter').addEventListener('change', () => { state.page = 1; renderTable(); });
+
+$('resetFiltersBtn').addEventListener('click', () => {
+  $('searchInput').value = '';
+  $('zoneFilter').value = 'all';
+  $('fieldFilter').value = 'all';
+  state.page = 1;
+  renderTable();
+});
+
+document.querySelectorAll('.data-table th.sortable').forEach(th => {
+  th.addEventListener('click', () => {
+    const key = th.dataset.sort;
+    if (state.sort.key === key) {
+      state.sort.dir = state.sort.dir === 'asc' ? 'desc' : 'asc';
+    } else {
+      state.sort.key = key;
+      state.sort.dir = key === 'risk' || key === 'rate' ? 'desc' : 'asc';
+    }
+    renderTable();
+  });
+});
+
+$('tableBody').addEventListener('click', e => {
+  const tr = e.target.closest('tr[data-row-index]');
+  if (tr) openWellModal(tr.dataset.rowIndex);
+});
+
+$('modalClose').addEventListener('click', () => $('wellModal').classList.remove('open'));
+$('wellModal').addEventListener('click', e => {
+  if (e.target.id === 'wellModal') $('wellModal').classList.remove('open');
+});
+
+$('exportBtn').addEventListener('click', exportFilteredCSV);
+
+initUsersAdminHandlers();
+
+// Start
+restoreSession().then(user => {
+  if (user) enterApp(user);
+  else showLoginScreen();
+});

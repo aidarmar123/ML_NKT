@@ -10,7 +10,43 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <!-- LOGIN SCREEN -->
+  <div class="login-screen" id="loginScreen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-logo">КА</div>
+        <div>
+          <strong>КоррАналитика</strong>
+          <span>Система мониторинга коррозии НКТ</span>
+        </div>
+      </div>
+
+      <form id="loginForm" class="login-form">
+        <div class="form-group">
+          <label for="loginUsername">Логин</label>
+          <input type="text" id="loginUsername" class="input" placeholder="admin / engineer / director" required autocomplete="username" />
+        </div>
+        <div class="form-group">
+          <label for="loginPassword">Пароль</label>
+          <input type="password" id="loginPassword" class="input" placeholder="Введите пароль" required autocomplete="current-password" />
+        </div>
+        <div class="login-error" id="loginError" hidden></div>
+        <button type="submit" class="btn btn-primary btn-full" id="loginSubmitBtn">Войти в систему</button>
+      </form>
+
+      <div class="quick-login">
+        <span>Быстрый вход для демонстрации:</span>
+        <div class="quick-login-btns">
+          <button type="button" class="btn btn-ghost btn-sm" data-quick-user="admin" data-quick-pass="admin123">Админ</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-quick-user="engineer" data-quick-pass="eng123">Инженер</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-quick-user="director" data-quick-pass="dir123">Руководитель</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MAIN APPLICATION -->
+  <div class="app-shell" id="appShell" hidden>
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-logo">КА</div>
@@ -21,17 +57,17 @@
       </div>
 
       <nav class="nav" id="mainNav">
-        <button class="nav-btn active" data-view="overview">
+        <button class="nav-btn active" data-view="overview" data-roles="admin,engineer,director">
           <span class="nav-icon">◫</span>
           <span>Обзор и реестр</span>
         </button>
-        <button class="nav-btn" data-view="analytics">
+        <button class="nav-btn" data-view="analytics" data-roles="admin,director">
           <span class="nav-icon">◔</span>
-          <span>Аналитика</span>
+          <span>Подробная статистика</span>
         </button>
-        <button class="nav-btn" data-view="integration">
-          <span class="nav-icon">⇄</span>
-          <span>Модель и API</span>
+        <button class="nav-btn" data-view="users" data-roles="admin">
+          <span class="nav-icon">⚇</span>
+          <span>Пользователи</span>
         </button>
       </nav>
 
@@ -39,8 +75,17 @@
         <div class="status-header">
           <span class="dot dot-warn" id="modelStatusDot"></span>
           <strong id="modelStatusTitle">Проверка сервера...</strong>
+          <button class="icon-btn" id="quickReloadModelBtn" data-roles="admin" title="Перезагрузить model.joblib">↻</button>
         </div>
         <p id="modelStatusDesc">Подключаемся к локальному API модели.</p>
+      </div>
+
+      <div class="user-card">
+        <div class="user-info">
+          <strong id="currentUserName">—</strong>
+          <span id="currentUserRole" class="role-badge">—</span>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="logoutBtn" title="Выйти из аккаунта">Выйти</button>
       </div>
 
       <div class="sidebar-footer">
@@ -49,7 +94,7 @@
       </div>
     </aside>
 
-    <main class="workspace">
+    <main class="workspace" id="dropZone">
       <header class="topbar">
         <div class="topbar-title">
           <h1 id="pageTitle">Обзор и реестр скважин</h1>
@@ -57,7 +102,7 @@
         </div>
 
         <div class="topbar-actions">
-          <label class="btn btn-primary">
+          <label class="btn btn-primary" id="uploadBtnLabel" data-roles="admin,engineer">
             <input id="fileInput" type="file" accept=".csv,.xlsx,.xls" />
             <span>＋ Загрузить файл</span>
           </label>
@@ -65,12 +110,13 @@
         </div>
       </header>
 
-      <!-- VIEW 1: OVERVIEW & TABLE -->
+      <!-- VIEW 1: OVERVIEW & REGISTRY (ALL ROLES) -->
       <section class="view active" id="view-overview">
         <div class="validation-banner" id="validationBanner" hidden>
           <div class="validation-content" id="validationContent"></div>
           <button class="validation-close" id="validationClose" title="Скрыть">×</button>
         </div>
+
         <div class="kpi-grid">
           <article class="kpi-card">
             <span class="kpi-label">Всего скважин</span>
@@ -78,7 +124,7 @@
             <span class="kpi-sub" id="kpiSourceBadge">Ожидание файла</span>
           </article>
           <article class="kpi-card kpi-danger">
-            <span class="kpi-label" id="kpiHighLabel">Красная зона (высокий риск)</span>
+            <span class="kpi-label">Красная зона (высокий риск)</span>
             <strong class="kpi-value mono" id="kpiHigh">—</strong>
             <span class="kpi-sub" id="kpiHighShare">Нет данных</span>
           </article>
@@ -88,7 +134,7 @@
             <span class="kpi-sub" id="kpiMediumSub">Нет данных</span>
           </article>
           <article class="kpi-card">
-            <span class="kpi-label" id="kpiRateLabel">Скорость коррозии (ML)</span>
+            <span class="kpi-label">Скорость коррозии (ML)</span>
             <strong class="kpi-value mono" id="kpiAvgRate">—</strong>
             <span class="kpi-sub" id="kpiRateSub">ср. прогноз, мм/год</span>
           </article>
@@ -98,8 +144,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Распределение по зонам</h2>
-                <span class="card-sub" id="donutSub">По зонам риска модели ML_NKT</span>
+                <h2>Краткая сводка по зонам</h2>
+                <span class="card-sub">Распределение фонда по оценке ML_NKT</span>
               </div>
               <span class="badge badge-model" id="modeBadge">Модель ML_NKT</span>
             </div>
@@ -110,20 +156,20 @@
                   <span>скважин</span>
                 </div>
               </div>
-              <div class="donut-legend" id="donutLegend">
+              <div class="donut-legend">
                 <div class="legend-item">
                   <span class="dot dot-red"></span>
-                  <span class="legend-name" id="legRedName">Красная зона</span>
+                  <span class="legend-name">Красная зона</span>
                   <strong class="mono" id="legRedVal">—</strong>
                 </div>
                 <div class="legend-item">
                   <span class="dot dot-warn"></span>
-                  <span class="legend-name" id="legYellowName">Жёлтая зона</span>
+                  <span class="legend-name">Жёлтая зона</span>
                   <strong class="mono" id="legYellowVal">—</strong>
                 </div>
                 <div class="legend-item">
                   <span class="dot dot-green"></span>
-                  <span class="legend-name" id="legGreenName">Зелёная зона</span>
+                  <span class="legend-name">Зелёная зона</span>
                   <strong class="mono" id="legGreenVal">—</strong>
                 </div>
                 <div class="legend-item">
@@ -138,8 +184,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Топ месторождений по риску</h2>
-                <span class="card-sub">Доля проблемных скважин</span>
+                <h2>Топ-5 месторождений по риску</h2>
+                <span class="card-sub">Доля скважин в красной зоне</span>
               </div>
             </div>
             <div class="bars-container" id="fieldMiniBars">
@@ -157,15 +203,16 @@
             <div class="toolbar-controls">
               <input type="text" class="input" id="searchInput" placeholder="Поиск: скважина или месторождение..." />
               <select class="select" id="zoneFilter">
-                <option value="all">Все статусы / зоны</option>
+                <option value="all">Все зоны</option>
                 <option value="red">Красная зона</option>
-                <option value="yellow">Жёлтая зона (внимание)</option>
+                <option value="yellow">Жёлтая зона</option>
                 <option value="green">Зелёная зона</option>
                 <option value="unknown">Нет данных</option>
               </select>
               <select class="select" id="fieldFilter">
                 <option value="all">Все месторождения</option>
               </select>
+              <button class="btn btn-ghost btn-sm" id="resetFiltersBtn" title="Сбросить все фильтры">Сбросить</button>
             </div>
           </div>
 
@@ -186,7 +233,7 @@
               <tbody id="tableBody">
                 <tr>
                   <td colspan="8" class="empty-cell">
-                    Загрузите сырой <b>Данные.xlsx</b> или <b>.csv</b> для анализа и расчёта рисков
+                    Загрузите файл <b>.xlsx</b> или <b>.csv</b> (или перетащите его на страницу) для расчёта рисков моделью ML_NKT
                   </td>
                 </tr>
               </tbody>
@@ -200,7 +247,7 @@
         </div>
       </section>
 
-      <!-- VIEW 2: ANALYTICS -->
+      <!-- VIEW 2: DETAILED ANALYTICS (ADMIN & DIRECTOR ONLY) -->
       <section class="view" id="view-analytics">
         <div class="analytics-grid">
           <div class="card">
@@ -218,7 +265,21 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Распределение по месторождениям</h2>
+                <h2>Ключевые факторы коррозии по фонду (SHAP)</h2>
+                <span class="card-sub">Частота влияния факторов на высокий риск</span>
+              </div>
+            </div>
+            <div class="bars-container" id="topFactorsBars">
+              <div class="empty-mini">Нет загруженных данных</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="analytics-grid" style="margin-top: 16px;">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Все месторождения по уровню риска</h2>
                 <span class="card-sub">Количество проблемных скважин к общему числу</span>
               </div>
             </div>
@@ -226,62 +287,93 @@
               <div class="empty-mini">Нет загруженных данных</div>
             </div>
           </div>
-        </div>
-      </section>
 
-      <!-- VIEW 3: INTEGRATION & API -->
-      <section class="view" id="view-integration">
-        <div class="integration-grid">
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Локальный сервер модели (FastAPI)</h2>
-                <span class="card-sub">Автоматический расчёт при загрузке .xlsx / .csv</span>
+                <h2>История последних расчётов</h2>
+                <span class="card-sub">Журнал загрузок и прогонов модели ML_NKT</span>
               </div>
             </div>
-            <div class="form-body">
-              <label class="field-label" for="apiUrlInput">Базовый URL сервера</label>
-              <div class="input-row">
-                <input type="url" class="input" id="apiUrlInput" placeholder="http://127.0.0.1:8000" />
-                <button class="btn btn-primary" id="saveApiBtn">Сохранить</button>
-                <button class="btn btn-ghost" id="checkApiBtn">Проверить</button>
+            <div class="table-wrap">
+              <table class="data-table compact-table">
+                <thead>
+                  <tr>
+                    <th>Файл</th>
+                    <th>Кто загрузил</th>
+                    <th>Скважин</th>
+                    <th>Зоны (К/Ж/З)</th>
+                    <th>Время</th>
+                  </tr>
+                </thead>
+                <tbody id="runsHistoryBody">
+                  <tr><td colspan="5" class="empty-cell">История расчётов пока пуста</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: USERS MANAGEMENT (ADMIN ONLY) -->
+      <section class="view" id="view-users">
+        <div class="analytics-grid">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Добавить пользователя</h2>
+                <span class="card-sub">Создание учётной записи с разграничением прав</span>
               </div>
-              <p class="help-text">
-                При загрузке файла сайт отправляет его на <code>POST /predict</code> (multipart/form-data).
-                Предобработка сырого Excel, расчёт дебита воды и инференс выполняются на стороне Python.
-              </p>
+            </div>
+            <form id="createUserForm" class="form-body">
+              <div class="form-group">
+                <label class="field-label" for="newUsername">Логин</label>
+                <input type="text" id="newUsername" class="input" placeholder="например, ivanov" required />
+              </div>
+              <div class="form-group">
+                <label class="field-label" for="newDisplayName">Имя / Должность</label>
+                <input type="text" id="newDisplayName" class="input" placeholder="Иванов И.И." required />
+              </div>
+              <div class="form-group">
+                <label class="field-label" for="newUserRole">Роль</label>
+                <select id="newUserRole" class="select" style="width: 100%;">
+                  <option value="engineer">Инженер-технолог (загрузка + главная)</option>
+                  <option value="director">Руководитель (просмотр + статистика)</option>
+                  <option value="admin">Администратор (полный доступ)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="field-label" for="newPassword">Пароль</label>
+                <input type="password" id="newPassword" class="input" placeholder="Минимум 4 символа" required minlength="4" />
+              </div>
               <div class="api-test-row">
-                <button class="btn btn-secondary" id="reloadModelBtn">↻ Перезагрузить model.joblib</button>
-                <span class="api-feedback" id="apiFeedback"></span>
+                <button type="submit" class="btn btn-primary">Создать пользователя</button>
+                <span class="api-feedback" id="userFormFeedback"></span>
               </div>
-            </div>
+            </form>
           </div>
 
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Контракт ответа ML_NKT (cls + reg)</h2>
-                <span class="card-sub">Соответствует server.py + src/predict.py</span>
+                <h2>Список пользователей</h2>
+                <span class="card-sub">Активные учётные записи системы</span>
               </div>
             </div>
-            <div class="form-body">
-              <pre class="code-block">{
-  "Cкважина": "C04_3126",
-  "prob_corrosion": 0.845,
-  "pred_label": 1,
-  "threshold": 0.35,
-  "red_threshold": 0.62,
-  "risk_rank": 1,
-  "risk_zone": "red",
-  "recommendation": "Срочный осмотр НКТ / усиленное ингибирование",
-  "top_factors": [
-    { "feature": "Cредняя обводненность, %", "shap_value": 0.42 }
-  ],
-  "pred_rate_mm_yr": 2.45,
-  "pred_p10_mm_yr": 1.18,
-  "pred_p90_mm_yr": 4.92,
-  "prediction_regime": "known_field"
-}</pre>
+            <div class="table-wrap">
+              <table class="data-table compact-table">
+                <thead>
+                  <tr>
+                    <th>Логин</th>
+                    <th>Имя</th>
+                    <th>Роль</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="usersTableBody">
+                  <tr><td colspan="4" class="empty-cell">Загрузка...</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -312,6 +404,6 @@
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <script type="module" src="js/main.js"></script>
 </body>
 </html>

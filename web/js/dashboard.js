@@ -1,23 +1,7 @@
-const state = {
-  rows: [],
-  fileName: '',
-  hasRegression: false,
-  elapsedMs: null,
-  threshold: null,
-  redThreshold: null,
-  server: {
-    online: false,
-    modelLoaded: false,
-    regModelLoaded: false,
-    threshold: null,
-    redThreshold: null,
-    error: '',
-    regError: ''
-  },
-  sort: { key: 'rank', dir: 'asc' },
-  page: 1,
-  pageSize: 50
-};
+/** Dashboard rendering, ML file upload, detailed analytics, and export. */
+
+import { apiFetch } from './api.js';
+import { getCurrentUser } from './auth.js';
 
 const $ = id => document.getElementById(id);
 
@@ -25,16 +9,27 @@ const RECOMMENDATIONS = {
   red: 'Срочный осмотр НКТ / усиленное ингибирование',
   yellow: 'Дополнительная диагностика и контроль',
   green: 'Штатный режим эксплуатации',
-  unknown: 'Недостаточно данных для оценки'
+  unknown: 'Недостаточно данных для оценки',
 };
 
-const PAGE_TITLES = {
-  overview: 'Обзор и реестр скважин',
-  analytics: 'Аналитика по фонду',
-  integration: 'Подключение модели и API'
+export const state = {
+  rows: [],
+  fileName: '',
+  uploadedBy: '',
+  hasRegression: false,
+  elapsedMs: null,
+  server: {
+    online: false,
+    modelLoaded: false,
+    regModelLoaded: false,
+    threshold: null,
+    redThreshold: null,
+    error: '',
+  },
+  sort: { key: 'rank', dir: 'asc' },
+  page: 1,
+  pageSize: 50,
 };
-
-/* ---------- Utils ---------- */
 
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, ch => ({
@@ -42,7 +37,7 @@ function escapeHtml(value) {
     '<': '&lt;',
     '>': '&gt;',
     '"': '&quot;',
-    "'": '&#039;'
+    "'": '&#039;',
   }[ch]));
 }
 
@@ -52,21 +47,12 @@ function toNumber(value) {
   return Number.isFinite(n) ? n : null;
 }
 
-function getApiBase() {
-  const saved = (localStorage.getItem('corrosionApiBase') || '').trim().replace(/\/+$/, '');
-  if (saved) return saved;
-  if (window.location.protocol.startsWith('http')) {
-    return window.location.origin;
-  }
-  return 'http://127.0.0.1:8000';
-}
-
-function setLoading(open, title = 'Идёт расчёт моделью...') {
+export function setLoading(open, title = 'Идёт расчёт моделью...') {
   $('loadingTitle').textContent = title;
   $('loadingOverlay').classList.toggle('open', open);
 }
 
-function showValidationBanner(type, message) {
+export function showValidationBanner(type, message) {
   const el = $('validationBanner');
   if (!el) return;
   if (!message) {
@@ -80,14 +66,12 @@ function showValidationBanner(type, message) {
   el.hidden = false;
 }
 
-/* ---------- ML_NKT (cls + reg) Contract ---------- */
-
 function normalizeZone(rawZone, predLabel, prob, threshold) {
   if (rawZone !== undefined && rawZone !== null && String(rawZone).trim() !== '') {
     const z = String(rawZone).toLowerCase().trim();
-    if (z.includes('red') || z.includes('красн') || z.includes('высок')) return 'red';
-    if (z.includes('yellow') || z.includes('жёлт') || z.includes('желт') || z.includes('средн') || z.includes('вниман')) return 'yellow';
-    if (z.includes('green') || z.includes('зел') || z.includes('низк')) return 'green';
+    if (z.includes('red') || z.includes('красн')) return 'red';
+    if (z.includes('yellow') || z.includes('жёлт') || z.includes('желт')) return 'yellow';
+    if (z.includes('green') || z.includes('зел')) return 'green';
   }
   const thr = threshold !== null ? threshold : 0.5;
   if (predLabel === 1 || (prob !== null && prob >= thr)) return 'red';
@@ -95,45 +79,28 @@ function normalizeZone(rawZone, predLabel, prob, threshold) {
   return 'unknown';
 }
 
-function parseFactorsString(text) {
-  if (!text) return [];
-  return String(text)
-    .split(';')
-    .map(s => s.trim())
-    .filter(Boolean)
-    .map(chunk => {
-      const m = chunk.match(/^(.+?)\s*\(([+-]?\d+(?:\.\d+)?)\)$/);
-      return m
-        ? { feature: m[1].trim(), shap_value: Number(m[2]) }
-        : { feature: chunk, shap_value: null };
-    });
-}
-
 function normalizePrediction(record) {
-  const well = record['Cкважина'] ?? record['Скважина'] ?? record.well ?? record.Well;
+  const well = record['Cкважина'] ?? record['Скважина'] ?? record.well;
   if (well === undefined || well === null || String(well).trim() === '') return null;
 
-  let prob = toNumber(record.prob_corrosion ?? record.corrosion_risk ?? record.probability ?? record.risk);
+  let prob = toNumber(record.prob_corrosion);
   if (prob !== null && prob > 1) prob /= 100;
   if (prob !== null) prob = Math.max(0, Math.min(1, prob));
 
-  const predLabel = toNumber(record.pred_label ?? record.label);
+  const predLabel = toNumber(record.pred_label);
   const threshold = toNumber(record.threshold);
   const redThreshold = toNumber(record.red_threshold);
-  const rank = toNumber(record.risk_rank ?? record.rank);
-  const zone = normalizeZone(record.risk_zone ?? record.zone, predLabel, prob, threshold);
+  const rank = toNumber(record.risk_rank);
+  const zone = normalizeZone(record.risk_zone, predLabel, prob, threshold);
   const explanation = String(record.top_features_explanation ?? '').trim();
-  const topFactors = Array.isArray(record.top_factors) && record.top_factors.length
-    ? record.top_factors
-    : parseFactorsString(explanation);
+  const topFactors = Array.isArray(record.top_factors) ? record.top_factors : [];
   const recommendation = String(record.recommendation || RECOMMENDATIONS[zone] || '').trim();
 
-  // Regression fields (src/regression/predict.py)
-  const predRate = toNumber(record.pred_rate_mm_yr ?? record.pred_corrosion_rate_mm_yr);
+  const predRate = toNumber(record.pred_rate_mm_yr);
   const predP10 = toNumber(record.pred_p10_mm_yr);
   const predP90 = toNumber(record.pred_p90_mm_yr);
   const predictionRegime = record.prediction_regime ? String(record.prediction_regime).trim() : '';
-  const rateExplanation = String(record.rate_explanation ?? (predRate !== null ? record.explanation ?? '' : '')).trim();
+  const rateExplanation = String(record.rate_explanation ?? '').trim();
 
   return {
     well: String(well).trim(),
@@ -150,7 +117,7 @@ function normalizePrediction(record) {
     predP10,
     predP90,
     predictionRegime,
-    rateExplanation
+    rateExplanation,
   };
 }
 
@@ -158,14 +125,14 @@ function getRowMetrics(row) {
   const p = row.prediction;
   const isRatePredicted = Boolean(p && p.predRate !== null);
   const displayRate = isRatePredicted ? p.predRate : null;
-
   const pct = p && p.prob !== null ? Math.round(p.prob * 1000) / 10 : null;
   const zone = p ? p.zone : 'unknown';
+
   const zoneMap = {
-    red: { label: 'Красная зона', pill: 'pill-red', riskClass: 'risk-red', order: 1 },
-    yellow: { label: 'Жёлтая зона', pill: 'pill-yellow', riskClass: 'risk-yellow', order: 2 },
-    green: { label: 'Зелёная зона', pill: 'pill-green', riskClass: 'risk-green', order: 3 },
-    unknown: { label: 'Нет оценки', pill: 'pill-muted', riskClass: '', order: 4 }
+    red: { label: 'Красная зона', pill: 'pill-red', riskClass: 'risk-red', fill: 'fill-red', order: 1 },
+    yellow: { label: 'Жёлтая зона', pill: 'pill-yellow', riskClass: 'risk-yellow', fill: 'fill-yellow', order: 2 },
+    green: { label: 'Зелёная зона', pill: 'pill-green', riskClass: 'risk-green', fill: 'fill-green', order: 3 },
+    unknown: { label: 'Нет оценки', pill: 'pill-muted', riskClass: '', fill: '', order: 4 },
   };
   const z = zoneMap[zone] || zoneMap.unknown;
 
@@ -175,30 +142,53 @@ function getRowMetrics(row) {
     statusLabel: z.label,
     pillClass: z.pill,
     riskClass: z.riskClass,
+    fillClass: z.fill,
     zoneOrder: z.order,
     rank: p ? p.rank : null,
     explanation: p ? p.explanation : '',
     topFactors: p ? (p.topFactors || []) : [],
     recommendation: (p && p.recommendation) || RECOMMENDATIONS[zone] || RECOMMENDATIONS.unknown,
-    threshold: p ? p.threshold : null,
-    redThreshold: p ? p.redThreshold : null,
     displayRate,
     isRatePredicted,
     predP10: p ? p.predP10 : null,
     predP90: p ? p.predP90 : null,
     predictionRegime: p ? p.predictionRegime : '',
-    rateExplanation: p ? p.rateExplanation : ''
+    rateExplanation: p ? p.rateExplanation : '',
   };
 }
 
-/* ---------- Server Communication (ML Only) ---------- */
+export function applyRunPayload(payload, fallbackFilename = '') {
+  if (!payload || !Array.isArray(payload.predictions)) return;
+  state.fileName = payload.filename || fallbackFilename;
+  state.uploadedBy = payload.uploaded_by || '';
+  state.hasRegression = Boolean(payload.reg_model_loaded);
+  state.elapsedMs = payload.elapsed_ms ?? null;
+  state.page = 1;
 
-async function checkServerHealth() {
-  const base = getApiBase();
+  state.rows = payload.predictions.map((rec, idx) => {
+    const norm = normalizePrediction(rec);
+    return {
+      index: idx,
+      well: norm ? norm.well : `row_${idx}`,
+      field: String(rec.field ?? '—').trim() || '—',
+      depth: toNumber(rec.depth),
+      prediction: norm,
+    };
+  });
+
+  if (Array.isArray(payload.warnings) && payload.warnings.length) {
+    showValidationBanner('warn', 'Предупреждения валидации:\n• ' + payload.warnings.join('\n• '));
+  } else {
+    showValidationBanner(null, '');
+  }
+
+  populateFieldFilter();
+  renderAll();
+}
+
+export async function checkServerHealth() {
   try {
-    const res = await fetch(`${base}/health`, { method: 'GET' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await apiFetch('/health');
     state.server = {
       online: true,
       modelLoaded: Boolean(data.model_loaded),
@@ -206,7 +196,6 @@ async function checkServerHealth() {
       threshold: data.threshold ?? null,
       redThreshold: data.red_threshold ?? null,
       error: data.error || '',
-      regError: data.reg_error || ''
     };
   } catch (err) {
     state.server = {
@@ -216,57 +205,77 @@ async function checkServerHealth() {
       threshold: null,
       redThreshold: null,
       error: err.message,
-      regError: ''
     };
   }
   renderStatus();
   return state.server;
 }
 
-async function uploadFileToServer(file) {
-  const base = getApiBase();
+export async function loadLatestRun() {
+  try {
+    const data = await apiFetch('/api/runs/latest');
+    if (data.run) {
+      applyRunPayload(data.run);
+    }
+  } catch {
+    // ignore if none
+  }
+}
+
+export async function loadRunsHistory() {
+  const user = getCurrentUser();
+  if (!user || !['admin', 'director'].includes(user.role)) return;
+  const tbody = $('runsHistoryBody');
+  try {
+    const data = await apiFetch('/api/runs/history');
+    const runs = data.runs || [];
+    if (!runs.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">История расчётов пока пуста</td></tr>';
+      return;
+    }
+    tbody.innerHTML = runs.map(r => {
+      const dt = r.created_at ? new Date(r.created_at).toLocaleString('ru-RU', {
+        day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit',
+      }) : '—';
+      return `
+        <tr>
+          <td class="mono">${escapeHtml(r.filename)}</td>
+          <td>${escapeHtml(r.uploaded_by)}</td>
+          <td class="mono">${r.total_wells}</td>
+          <td class="mono">
+            <span class="risk-red">${r.red_count}</span> /
+            <span class="risk-yellow">${r.yellow_count}</span> /
+            <span class="risk-green">${r.green_count}</span>
+          </td>
+          <td class="mono">${dt}</td>
+        </tr>
+      `;
+    }).join('');
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+export async function uploadFile(file) {
+  const srv = await checkServerHealth();
+  if (!srv.online) {
+    throw new Error('Нет связи с локальным сервером FastAPI. Запустите start_demo.bat.');
+  }
+  if (!srv.modelLoaded) {
+    throw new Error(srv.error || 'Модель классификации не загружена (artifacts/model.joblib).');
+  }
+
   const formData = new FormData();
   formData.append('file', file);
 
   setLoading(true, `Анализ файла ${file.name}...`);
   try {
-    const res = await fetch(`${base}/predict`, {
+    const payload = await apiFetch('/predict', {
       method: 'POST',
-      body: formData
+      body: formData,
     });
-    const payload = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(payload.detail || `Сервер вернул ошибку ${res.status}`);
-    }
-
-    const preds = Array.isArray(payload.predictions) ? payload.predictions : [];
-    state.fileName = file.name;
-    state.hasRegression = Boolean(payload.reg_model_loaded);
-    state.elapsedMs = payload.elapsed_ms ?? null;
-    state.threshold = payload.threshold ?? null;
-    state.redThreshold = payload.red_threshold ?? null;
-    state.page = 1;
-
-    state.rows = preds.map((rec, idx) => {
-      const norm = normalizePrediction(rec);
-      return {
-        index: idx,
-        well: norm ? norm.well : `row_${idx}`,
-        corrosion: toNumber(rec.fact_corrosion),
-        rate: toNumber(rec.rate),
-        field: String(rec.field ?? '—').trim() || '—',
-        depth: toNumber(rec.depth),
-        prediction: norm
-      };
-    });
-
-    if (Array.isArray(payload.warnings) && payload.warnings.length) {
-      showValidationBanner('warn', 'Предупреждения валидации:\n• ' + payload.warnings.join('\n• '));
-    } else {
-      showValidationBanner(null, '');
-    }
-    populateFieldFilter();
-    renderAll();
+    applyRunPayload(payload, file.name);
+    await loadRunsHistory();
   } finally {
     setLoading(false);
   }
@@ -283,40 +292,35 @@ function populateFieldFilter() {
 
 function renderStatus() {
   const srv = state.server;
-
   if (srv.online && srv.modelLoaded) {
     $('modelStatusDot').className = 'dot dot-green';
     $('modelStatusTitle').textContent = srv.regModelLoaded
       ? 'Модели: риск + скорость'
       : 'Модель риска активна';
     const thrText = srv.threshold !== null
-      ? `Пороги: жёлт. ${Math.round(srv.threshold * 100)}% / красн. ${Math.round((srv.redThreshold ?? srv.threshold) * 100)}%`
-      : 'FastAPI готов к расчёту.';
+      ? `Пороги: ${Math.round(srv.threshold * 100)}% / ${Math.round((srv.redThreshold ?? srv.threshold) * 100)}%`
+      : 'FastAPI готов.';
     $('modelStatusDesc').textContent = srv.regModelLoaded
-      ? `${thrText} · Регрессия скорости подключена.`
-      : `${thrText} · Регрессия скорости не загружена.`;
+      ? `${thrText} · Регрессия подключена.`
+      : `${thrText} · Регрессия не загружена.`;
   } else if (srv.online && !srv.modelLoaded) {
     $('modelStatusDot').className = 'dot dot-red';
     $('modelStatusTitle').textContent = 'Модель не загружена';
-    $('modelStatusDesc').textContent = srv.error || 'Поместите model.joblib в artifacts/model.joblib.';
+    $('modelStatusDesc').textContent = srv.error || 'Нет artifacts/model.joblib.';
   } else {
     $('modelStatusDot').className = 'dot dot-red';
     $('modelStatusTitle').textContent = 'Нет связи с сервером';
-    $('modelStatusDesc').textContent = 'Запустите start_demo.bat для подключения к ML-модели.';
+    $('modelStatusDesc').textContent = 'Запустите start_demo.bat.';
   }
 
-  const badge = $('modeBadge');
-  badge.textContent = state.hasRegression ? 'ML_NKT: риск + скорость' : 'Модель ML_NKT';
-  badge.className = 'badge badge-model';
-
-  $('donutSub').textContent = 'По зонам риска модели ML_NKT';
-
+  $('modeBadge').textContent = state.hasRegression ? 'ML_NKT: риск + скорость' : 'Модель ML_NKT';
   $('tableNotice').textContent = state.elapsedMs
-    ? `Расчёт модели выполнен за ${state.elapsedMs} мс. Кликните по строке для карточки скважины и рекомендаций.`
+    ? `Расчёт модели выполнен за ${state.elapsedMs} мс. Кликните по строке для карточки скважины.`
     : 'Кликните по строке для открытия карточки скважины и рекомендаций.';
 
+  const byStr = state.uploadedBy ? ` · загрузил: ${state.uploadedBy}` : '';
   $('fileMeta').textContent = state.fileName
-    ? `${state.fileName} · ${state.rows.length} скважин${state.elapsedMs ? ` · расчёт ${state.elapsedMs} мс` : ''}`
+    ? `${state.fileName} · ${state.rows.length} скважин${byStr}`
     : 'Файл данных не загружен';
 
   $('exportBtn').disabled = state.rows.length === 0;
@@ -343,21 +347,14 @@ function renderKPIsAndDonut() {
 
   $('kpiTotal').textContent = total || '—';
   $('kpiSourceBadge').textContent = total ? 'Оценено моделью ML' : 'Ожидание файла';
-
-  $('kpiHighLabel').textContent = 'Красная зона (высокий риск)';
   $('kpiHigh').textContent = total ? red : '—';
   $('kpiHighShare').textContent = total ? `${Math.round((red / total) * 100)}% от фонда` : 'Нет данных';
-
   $('kpiMedium').textContent = total ? yellow : '—';
   $('kpiMediumSub').textContent = total ? `${Math.round((yellow / total) * 100)}% от фонда` : 'Нет данных';
-
-  $('kpiRateLabel').textContent = 'Скорость коррозии (ML)';
   $('kpiAvgRate').textContent = (state.hasRegression && avgRate !== null) ? avgRate.toFixed(2) : '—';
   $('kpiRateSub').textContent = state.hasRegression ? 'ср. прогноз, мм/год' : 'Модель регрессии не активна';
 
   $('donutTotal').textContent = total || '—';
-  $('legRedName').textContent = 'Красная зона';
-  $('legGreenName').textContent = 'Зелёная зона';
   $('legRedVal').textContent = total ? red : '—';
   $('legYellowVal').textContent = total ? yellow : '—';
   $('legGreenVal').textContent = total ? green : '—';
@@ -381,7 +378,7 @@ function renderKPIsAndDonut() {
 function renderFieldBars(containerId, limit) {
   const container = $(containerId);
   if (!state.rows.length) {
-    container.innerHTML = '<div class="empty-mini">Загрузите CSV или XLSX для расчёта по месторождениям</div>';
+    container.innerHTML = '<div class="empty-mini">Нет загруженных данных</div>';
     return;
   }
 
@@ -417,25 +414,53 @@ function renderTopWellsBars() {
     container.innerHTML = '<div class="empty-mini">Нет загруженных данных</div>';
     return;
   }
-
   const top = [...state.rows]
     .map(row => ({ row, m: getRowMetrics(row) }))
     .filter(x => x.m.riskPct !== null)
     .sort((a, b) => (b.m.riskPct ?? -1) - (a.m.riskPct ?? -1))
     .slice(0, 10);
 
-  if (!top.length) {
-    container.innerHTML = '<div class="empty-mini">Нет оценок риска для построения графика</div>';
+  container.innerHTML = top.map(({ row, m }) => `
+    <div class="bar-row">
+      <span class="bar-label mono">${escapeHtml(row.well)}</span>
+      <div class="bar-track"><div class="bar-fill ${m.fillClass}" style="width: ${Math.min(100, m.riskPct)}%"></div></div>
+      <span class="bar-val mono">${m.riskPct}%</span>
+    </div>
+  `).join('');
+}
+
+function renderTopFactorsBars() {
+  const container = $('topFactorsBars');
+  if (!state.rows.length) {
+    container.innerHTML = '<div class="empty-mini">Нет загруженных данных</div>';
+    return;
+  }
+  const counts = new Map();
+  let totalRedYellow = 0;
+  state.rows.forEach(row => {
+    const m = getRowMetrics(row);
+    if (m.zone !== 'red' && m.zone !== 'yellow') return;
+    totalRedYellow += 1;
+    (m.topFactors || []).forEach(f => {
+      if (f.shap_value !== null && f.shap_value <= 0) return;
+      counts.set(f.feature, (counts.get(f.feature) || 0) + 1);
+    });
+  });
+
+  if (!counts.size || !totalRedYellow) {
+    container.innerHTML = '<div class="empty-mini">Нет положительных SHAP-факторов для отображения</div>';
     return;
   }
 
-  container.innerHTML = top.map(({ row, m }) => {
-    const fillClass = m.zone === 'red' ? 'fill-red' : m.zone === 'yellow' ? 'fill-yellow' : 'fill-green';
+  const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const maxVal = sorted[0][1] || 1;
+  container.innerHTML = sorted.map(([feat, cnt]) => {
+    const pct = Math.round((cnt / maxVal) * 100);
     return `
       <div class="bar-row">
-        <span class="bar-label mono">${escapeHtml(row.well)}</span>
-        <div class="bar-track"><div class="bar-fill ${fillClass}" style="width: ${Math.min(100, m.riskPct)}%"></div></div>
-        <span class="bar-val mono">${m.riskPct}%</span>
+        <span class="bar-label" title="${escapeHtml(feat)}">${escapeHtml(feat)}</span>
+        <div class="bar-track"><div class="bar-fill fill-red" style="width: ${pct}%"></div></div>
+        <span class="bar-val mono">${cnt} скв.</span>
       </div>
     `;
   }).join('');
@@ -460,14 +485,9 @@ function getFilteredSortedRows() {
   filtered.sort((a, b) => {
     const ma = getRowMetrics(a);
     const mb = getRowMetrics(b);
-    let va;
-    let vb;
-
     switch (key) {
       case 'rank':
-        va = ma.rank ?? (ma.riskPct !== null ? 100000 - ma.riskPct : 999999);
-        vb = mb.rank ?? (mb.riskPct !== null ? 100000 - mb.riskPct : 999999);
-        return (va - vb) * mult;
+        return ((ma.rank ?? 999999) - (mb.rank ?? 999999)) * mult;
       case 'well':
         return a.well.localeCompare(b.well, 'ru') * mult;
       case 'risk':
@@ -488,7 +508,7 @@ function getFilteredSortedRows() {
   return filtered;
 }
 
-function renderTable() {
+export function renderTable() {
   const rows = getFilteredSortedRows();
   const totalPages = Math.max(1, Math.ceil(rows.length / state.pageSize));
   if (state.page > totalPages) state.page = totalPages;
@@ -525,11 +545,18 @@ function renderTable() {
       rateHtml = `${m.displayRate.toFixed(2)}${rangeStr}`;
     }
 
+    const riskCell = m.riskPct !== null
+      ? `<div class="risk-cell-wrap">
+           <span class="mono risk-val ${m.riskClass}">${riskStr}</span>
+           <div class="risk-mini-track"><div class="risk-mini-fill ${m.fillClass}" style="width:${Math.min(100, m.riskPct)}%"></div></div>
+         </div>`
+      : '—';
+
     return `
       <tr data-row-index="${row.index}">
         <td class="mono">${rankStr}</td>
         <td class="well-id mono">${escapeHtml(row.well)}</td>
-        <td class="mono risk-val ${m.riskClass}">${riskStr}</td>
+        <td>${riskCell}</td>
         <td><span class="pill ${m.pillClass}">${m.statusLabel}</span></td>
         <td class="mono">${rateHtml}</td>
         <td>${escapeHtml(row.field)}</td>
@@ -541,11 +568,9 @@ function renderTable() {
 
   document.querySelectorAll('.data-table th.sortable').forEach(th => {
     const ind = th.querySelector('.sort-ind');
-    if (th.dataset.sort === state.sort.key) {
-      ind.textContent = state.sort.dir === 'asc' ? '▲' : '▼';
-    } else {
-      ind.textContent = '';
-    }
+    ind.textContent = th.dataset.sort === state.sort.key
+      ? (state.sort.dir === 'asc' ? '▲' : '▼')
+      : '';
   });
 
   $('pagination').innerHTML = `
@@ -570,7 +595,7 @@ function renderFactorChipsHtml(factors, rawExplanation) {
   return `<p>${escapeHtml(rawExplanation || '—')}</p>`;
 }
 
-function openWellModal(rowIndex) {
+export function openWellModal(rowIndex) {
   const row = state.rows.find(r => r.index === Number(rowIndex));
   if (!row) return;
   const m = getRowMetrics(row);
@@ -587,130 +612,30 @@ function openWellModal(rowIndex) {
   $('modalWellTitle').textContent = `Скважина ${row.well}`;
   $('modalWellBody').innerHTML = `
     <div class="detail-grid">
-      <div class="detail-item">
-        <span>Месторождение</span>
-        <strong>${escapeHtml(row.field)}</strong>
-      </div>
-      <div class="detail-item">
-        <span>Статус / Зона</span>
-        <strong><span class="pill ${m.pillClass}">${m.statusLabel}</span></strong>
-      </div>
-      <div class="detail-item">
-        <span>Риск коррозии (ML)</span>
-        <strong class="mono ${m.riskClass}">${m.riskPct !== null ? m.riskPct + '%' : '—'}</strong>
-      </div>
-      <div class="detail-item">
-        <span>Приоритет (rank)</span>
-        <strong class="mono">${m.rank !== null ? '#' + m.rank : '—'}</strong>
-      </div>
-      <div class="detail-item">
-        <span>Прогноз скорости (p10–p90)</span>
-        <strong class="mono">${predRateBlock}</strong>
-      </div>
-      <div class="detail-item">
-        <span>Глубина скважины</span>
-        <strong class="mono">${row.depth !== null ? row.depth.toLocaleString('ru-RU') + ' м' : '—'}</strong>
-      </div>
+      <div class="detail-item"><span>Месторождение</span><strong>${escapeHtml(row.field)}</strong></div>
+      <div class="detail-item"><span>Статус / Зона</span><strong><span class="pill ${m.pillClass}">${m.statusLabel}</span></strong></div>
+      <div class="detail-item"><span>Риск коррозии (ML)</span><strong class="mono ${m.riskClass}">${m.riskPct !== null ? m.riskPct + '%' : '—'}</strong></div>
+      <div class="detail-item"><span>Приоритет (rank)</span><strong class="mono">${m.rank !== null ? '#' + m.rank : '—'}</strong></div>
+      <div class="detail-item"><span>Прогноз скорости (p10–p90)</span><strong class="mono">${predRateBlock}</strong></div>
+      <div class="detail-item"><span>Глубина скважины</span><strong class="mono">${row.depth !== null ? row.depth.toLocaleString('ru-RU') + ' м' : '—'}</strong></div>
     </div>
     <div class="detail-explanation">
       <span>Ключевые факторы риска (SHAP)</span>
       ${renderFactorChipsHtml(m.topFactors, m.explanation)}
     </div>
     ${rateExplHtml}
-    <div class="rec-box">
-      <span>Рекомендация по зоне</span>
-      <strong>${escapeHtml(m.recommendation)}</strong>
-    </div>
+    <div class="rec-box"><span>Рекомендация по зоне</span><strong>${escapeHtml(m.recommendation)}</strong></div>
   `;
   $('wellModal').classList.add('open');
 }
 
-function renderAll() {
-  renderStatus();
-  renderKPIsAndDonut();
-  renderFieldBars('fieldMiniBars', 5);
-  renderFieldBars('allFieldsBars', 20);
-  renderTopWellsBars();
-  renderTable();
-}
-
-/* ---------- Events ---------- */
-
-$('mainNav').addEventListener('click', e => {
-  const btn = e.target.closest('.nav-btn');
-  if (!btn) return;
-  const viewId = btn.dataset.view;
-  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b === btn));
-  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === `view-${viewId}`));
-  $('pageTitle').textContent = PAGE_TITLES[viewId] || 'КоррАналитика';
-});
-
-function applyTheme(theme) {
-  document.documentElement.setAttribute('data-theme', theme);
-  localStorage.setItem('theme', theme);
-  $('themeToggle').textContent = theme === 'dark' ? '☀ Светлая' : '☾ Тёмная';
-}
-
-applyTheme(localStorage.getItem('theme') || 'dark');
-$('themeToggle').addEventListener('click', () => {
-  const cur = document.documentElement.getAttribute('data-theme');
-  applyTheme(cur === 'dark' ? 'light' : 'dark');
-});
-
-$('fileInput').addEventListener('change', async e => {
-  const file = e.target.files[0];
-  if (!file) return;
-  try {
-    const srv = await checkServerHealth();
-    if (!srv.online) {
-      throw new Error('Нет связи с локальным сервером FastAPI. Запустите start_demo.bat и повторите загрузку.');
-    }
-    if (!srv.modelLoaded) {
-      throw new Error(srv.error || 'Модель классификации не загружена. Поместите model.joblib в artifacts/model.joblib и нажмите «Перезагрузить».');
-    }
-    await uploadFileToServer(file);
-  } catch (err) {
-    showValidationBanner('error', err.message);
-  }
-  e.target.value = '';
-});
-
-$('validationClose')?.addEventListener('click', () => showValidationBanner(null, ''));
-
-$('searchInput').addEventListener('input', () => { state.page = 1; renderTable(); });
-$('zoneFilter').addEventListener('change', () => { state.page = 1; renderTable(); });
-$('fieldFilter').addEventListener('change', () => { state.page = 1; renderTable(); });
-
-document.querySelectorAll('.data-table th.sortable').forEach(th => {
-  th.addEventListener('click', () => {
-    const key = th.dataset.sort;
-    if (state.sort.key === key) {
-      state.sort.dir = state.sort.dir === 'asc' ? 'desc' : 'asc';
-    } else {
-      state.sort.key = key;
-      state.sort.dir = key === 'risk' || key === 'rate' ? 'desc' : 'asc';
-    }
-    renderTable();
-  });
-});
-
-$('tableBody').addEventListener('click', e => {
-  const tr = e.target.closest('tr[data-row-index]');
-  if (tr) openWellModal(tr.dataset.rowIndex);
-});
-
-$('modalClose').addEventListener('click', () => $('wellModal').classList.remove('open'));
-$('wellModal').addEventListener('click', e => {
-  if (e.target.id === 'wellModal') $('wellModal').classList.remove('open');
-});
-
-$('exportBtn').addEventListener('click', () => {
+export function exportFilteredCSV() {
   const rows = getFilteredSortedRows();
   if (!rows.length) return;
   const header = [
     'Приоритет', 'Скважина', 'Риск, %', 'Зона / Статус',
     'Прогноз скорости, мм/год', 'p10, мм/год', 'p90, мм/год',
-    'Месторождение', 'Глубина, м', 'Факторы', 'Рекомендация'
+    'Месторождение', 'Глубина, м', 'Факторы', 'Рекомендация',
   ];
   const body = rows.map(row => {
     const m = getRowMetrics(row);
@@ -725,7 +650,7 @@ $('exportBtn').addEventListener('click', () => {
       row.field,
       row.depth ?? '',
       m.explanation,
-      m.recommendation
+      m.recommendation,
     ];
   });
   const csv = '\ufeff' + [header, ...body]
@@ -737,41 +662,14 @@ $('exportBtn').addEventListener('click', () => {
   a.download = 'реестр_скважин.csv';
   a.click();
   URL.revokeObjectURL(a.href);
-});
+}
 
-// Integration / API settings
-$('apiUrlInput').value = localStorage.getItem('corrosionApiBase') || getApiBase();
-
-$('saveApiBtn').addEventListener('click', async () => {
-  const url = $('apiUrlInput').value.trim().replace(/\/+$/, '');
-  if (url) localStorage.setItem('corrosionApiBase', url);
-  else localStorage.removeItem('corrosionApiBase');
-  const srv = await checkServerHealth();
-  $('apiFeedback').textContent = srv.online
-    ? (srv.modelLoaded ? `Подключено (риск: да, скорость: ${srv.regModelLoaded ? 'да' : 'нет'}).` : `Сервер онлайн, но модель не загружена (${srv.error}).`)
-    : `Сервер недоступен (${srv.error}).`;
-});
-
-$('checkApiBtn').addEventListener('click', async () => {
-  $('apiFeedback').textContent = 'Проверка...';
-  const srv = await checkServerHealth();
-  $('apiFeedback').textContent = srv.online
-    ? `Онлайн · классификация: ${srv.modelLoaded ? 'ОК' : 'нет'} · регрессия: ${srv.regModelLoaded ? 'ОК' : 'нет'}`
-    : `Нет связи с сервером (${srv.error}).`;
-});
-
-$('reloadModelBtn').addEventListener('click', async () => {
-  $('apiFeedback').textContent = 'Перезагрузка моделей...';
-  try {
-    const res = await fetch(`${getApiBase()}/reload-model`, { method: 'POST' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    await checkServerHealth();
-    $('apiFeedback').textContent = `Готово · классификация: ${state.server.modelLoaded ? 'ОК' : 'нет'} · регрессия: ${state.server.regModelLoaded ? 'ОК' : 'нет'}`;
-  } catch (err) {
-    $('apiFeedback').textContent = `Ошибка: ${err.message}`;
-  }
-});
-
-// Initial
-renderAll();
-checkServerHealth();
+export function renderAll() {
+  renderStatus();
+  renderKPIsAndDonut();
+  renderFieldBars('fieldMiniBars', 5);
+  renderFieldBars('allFieldsBars', 20);
+  renderTopWellsBars();
+  renderTopFactorsBars();
+  renderTable();
+}
