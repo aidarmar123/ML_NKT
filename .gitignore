@@ -5,3 +5,4 @@ __pycache__/
 .DS_Store
 artifacts/
 catboost_info/
+app.db

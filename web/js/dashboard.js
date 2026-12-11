@@ -53,6 +53,7 @@ export const state = {
   },
   sort: { key: 'rank', dir: 'asc' },
   selectedField: 'all',
+  top20Only: false,
   fieldOptions: [],
   acActiveIndex: -1,
   page: 1,
@@ -264,6 +265,7 @@ export function applyRunPayload(payload, fallbackFilename = '') {
       well: norm ? norm.well : `row_${idx}`,
       field: String(rec.field ?? '—').trim() || '—',
       depth: toNumber(rec.depth),
+      dataCompleteness: toNumber(rec.data_completeness),
       prediction: norm,
     };
   });
@@ -825,7 +827,7 @@ function getFilteredSortedRows() {
     }
   });
 
-  return filtered;
+  return state.top20Only ? filtered.slice(0, 20) : filtered;
 }
 
 export function renderTable() {
@@ -988,7 +990,7 @@ export function openWellModal(rowIndex) {
       <div class="detail-item"><span>${m.hasPhysics ? 'Риск отказа (RBI / ML)' : 'Риск коррозии (ML)'}</span><strong class="mono ${m.riskClass}">${riskDetailStr}</strong></div>
       <div class="detail-item"><span>Приоритет${m.cofLevel ? ' / CoF' : ' (rank)'}</span><strong class="mono">${m.rank !== null ? '#' + m.rank : '—'}${m.cofLevel ? ' · ' + escapeHtml(cofLabel) : ''}</strong></div>
       <div class="detail-item"><span>Прогноз скорости (p10–p90)</span><strong class="mono">${predRateBlock}</strong></div>
-      <div class="detail-item"><span>Глубина скважины</span><strong class="mono">${row.depth !== null ? row.depth.toLocaleString('ru-RU') + ' м' : '—'}</strong></div>
+      <div class="detail-item"><span>Глубина / Полнота данных</span><strong class="mono">${row.depth !== null ? row.depth.toLocaleString('ru-RU') + ' м' : '—'}${row.dataCompleteness !== null ? ` · <span class="${row.dataCompleteness >= 80 ? 'risk-green' : row.dataCompleteness >= 50 ? 'risk-yellow' : 'risk-red'}">${row.dataCompleteness.toFixed(0)}%</span>` : ''}</strong></div>
     </div>
     ${physHtml}
     <div class="detail-explanation">
@@ -1010,7 +1012,7 @@ export function exportFilteredCSV() {
     'Приоритет', 'Скважина', 'Риск (RBI), %', 'Риск (ML), %', 'Уровень риска',
     'CoF', 'P0 Override', 'Δlogit (физика)', 'Физические механизмы',
     'Прогноз скорости, мм/год', 'p10, мм/год', 'p90, мм/год',
-    'Месторождение', 'Глубина, м', 'Факторы ML', 'Рекомендация',
+    'Месторождение', 'Глубина, м', 'Полнота данных, %', 'Факторы ML', 'Рекомендация',
   ];
   const body = rows.map(row => {
     const m = getRowMetrics(row);
@@ -1030,6 +1032,7 @@ export function exportFilteredCSV() {
       m.predP90 !== null ? m.predP90.toFixed(2) : '',
       row.field,
       row.depth ?? '',
+      row.dataCompleteness ?? '',
       (m.topFactors && m.topFactors.length)
         ? m.topFactors.map(f => f.display_value ? `${f.feature}: ${f.display_value}` : f.feature).join('; ')
         : m.explanation,

@@ -125,8 +125,17 @@ document.querySelectorAll('[data-quick-user]').forEach(btn => {
   });
 });
 
-$('logoutBtn').addEventListener('click', async () => {
+async function handleLogout() {
   await logout();
+  state.rows = [];
+  state.top20Only = false;
+  if ($('top20ToggleBtn')) $('top20ToggleBtn').classList.remove('active');
+  showLoginScreen();
+}
+
+$('logoutBtn')?.addEventListener('click', handleLogout);
+$('topbarLogoutBtn')?.addEventListener('click', handleLogout);
+window.addEventListener('corr:unauthorized', () => {
   showLoginScreen();
 });
 
@@ -185,9 +194,21 @@ $('searchInput').addEventListener('input', () => { state.page = 1; renderTable()
 $('zoneFilter').addEventListener('change', () => { state.page = 1; renderTable(); });
 initFieldAutocomplete();
 
+$('top20ToggleBtn')?.addEventListener('click', () => {
+  state.top20Only = !state.top20Only;
+  $('top20ToggleBtn').classList.toggle('active', state.top20Only);
+  if (state.top20Only) {
+    state.sort = { key: 'risk', dir: 'desc' };
+  }
+  state.page = 1;
+  renderTable();
+});
+
 $('resetFiltersBtn').addEventListener('click', () => {
   $('searchInput').value = '';
   $('zoneFilter').value = 'all';
+  state.top20Only = false;
+  $('top20ToggleBtn')?.classList.remove('active');
   selectFieldFilter('all');
 });
 

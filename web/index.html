@@ -143,6 +143,7 @@
             <span>＋ Загрузить файл</span>
           </label>
           <button class="btn btn-ghost" id="exportBtn" disabled title="Экспортировать текущую таблицу в CSV">↓ Экспорт CSV</button>
+          <button class="btn btn-ghost topbar-logout-btn" id="topbarLogoutBtn" title="Выйти из аккаунта">Выйти</button>
         </div>
       </header>
 
@@ -264,6 +265,7 @@
               <span class="row-counter mono" id="rowCount">0 записей</span>
             </div>
             <div class="toolbar-controls">
+              <button type="button" class="btn btn-ghost btn-sm top20-btn" id="top20ToggleBtn" title="Показать только 20 самых рисковых скважин в порядке приоритета">Топ-20 риска</button>
               <input type="text" class="input" id="searchInput" placeholder="Поиск: скважина или месторождение..." />
               <select class="select" id="zoneFilter">
                 <option value="all">Все уровни риска</option>

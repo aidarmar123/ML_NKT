@@ -512,6 +512,8 @@ def preprocess_raw_dataframe(
         if "Факты выявления коррозии НКТ на скважине" in df.columns
         else np.nan
     )
+    # Полнота данных по признакам классификации (0..100%)
+    meta["data_completeness"] = (cls_df.notna().mean(axis=1) * 100.0).round(1)
     return X_cls, wells, meta, X_reg, warnings, df
 
 
@@ -588,6 +590,7 @@ def run_inference(
         m_depth = meta.at[idx, "depth"]
         m_rate = meta.at[idx, "rate"]
         m_fact = meta.at[idx, "fact_corrosion"]
+        m_comp = meta.at[idx, "data_completeness"] if "data_completeness" in meta.columns else np.nan
         phys = physics_assessments[pos].to_dict() if physics_assessments is not None else {}
         row_vals = X_cls.loc[idx].to_dict()
         if df_physics is not None and pos < len(df_physics):
@@ -630,6 +633,7 @@ def run_inference(
                 "depth": None if pd.isna(m_depth) else float(m_depth),
                 "rate": None if pd.isna(m_rate) else float(m_rate),
                 "fact_corrosion": None if pd.isna(m_fact) else int(m_fact),
+                "data_completeness": None if pd.isna(m_comp) else float(m_comp),
             }
         )
 

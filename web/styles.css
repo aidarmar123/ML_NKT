@@ -2227,3 +2227,20 @@ body {
 .bar-seg.seg-red { background: var(--red); }
 .bar-seg.seg-yellow { background: var(--yellow); }
 .bar-seg.seg-green { background: var(--green); opacity: 0.72; }
+
+/* Top-20 Priority Toggle & Always-Visible Topbar Logout */
+.top20-btn.active {
+  background: var(--red-bg);
+  border-color: var(--red);
+  color: var(--red);
+}
+
+.topbar-logout-btn {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .topbar-logout-btn {
+    display: inline-flex;
+  }
+}
