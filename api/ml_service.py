@@ -674,6 +674,29 @@ def run_inference(
             else None
         )
 
+        # Per-well data completeness (% non-empty across pre-diagnostic input columns)
+        row_raw = df_raw.iloc[idx] if df_raw is not None else X_cls.iloc[idx]
+        non_diag_cols = [
+            c for c in row_raw.index
+            if c not in (
+                "№",
+                "Факты выявления коррозии НКТ на скважине",
+                "Зафиксированная скорость коррозии, мм/год",
+                "Группа прочности поврежденной НКТ",
+                "Тип повреждения",
+                "Степень достоверности данных по повреждениям",
+                "Отказы за весь период, кол-во",
+            )
+        ]
+        if non_diag_cols:
+            filled = sum(
+                1 for c in non_diag_cols
+                if pd.notna(row_raw[c]) and str(row_raw[c]).strip().lower() not in EMPTY_TOKENS
+            )
+            data_completeness_pct = round(100.0 * filled / len(non_diag_cols), 1)
+        else:
+            data_completeness_pct = 100.0
+
         # Physical telemetry for charts & well card
         temp_res = _safe_float(X_cls.at[idx, TEMP])
         water_cut = _safe_float(X_cls.at[idx, WATER_CUT])
@@ -719,6 +742,7 @@ def run_inference(
                 "wall_thickness_mm": wall_val,
                 "gost_125_loss_mm": gost_125_loss_mm,
                 "gost_125_days": gost_125_days,
+                "data_completeness_pct": data_completeness_pct,
                 "temp_res_c": temp_res,
                 "temp_wh_ramey_c": t_wh_ramey,
                 "water_cut": water_cut,

@@ -100,6 +100,12 @@ PhysicsStatus = Literal["full", "partial", "minimal_cls_only"]
 _ZONE_ORDER: dict[str, int] = {"green": 0, "yellow": 1, "red": 2, "critical": 3}
 _COF_RANK: dict[CofLevel, int] = {"low": 1, "medium": 2, "high": 3, "catastrophic": 4}
 
+# GOST 633-80 / 31446-2017 (ISO 11960 / API 5CT) wall thickness minus tolerance (12.5%, ~12% field rule)
+# and standard workover replacement horizon (~180 days).
+GOST_WALL_THINNING_FRAC = 0.125
+GOST_FIELD_THINNING_FRAC = 0.12
+NEXT_WORKOVER_HORIZON_DAYS = 180.0
+
 # Log-odds guardrail limits (fail-safe: physical layer never artificially discounts ML PoF without field proof).
 MIN_DELTA_LOGIT = 0.0
 MAX_DELTA_LOGIT = 1.00
@@ -1185,11 +1191,19 @@ def evaluate_well_physics(
             )
         )
 
-    # P2.1 Wall thickness allowance + optional regression rate coupling.
+    # P2.1 Wall thickness allowance + GOST 633-80 / 31446-2017 (12% / 12.5%) thinning horizon (~180 d).
     est_breakthrough_yr: float | None = None
+    gost_12pct_loss_mm: float | None = None
+    gost_125pct_loss_mm: float | None = None
+    est_12pct_days: float | None = None
+    next_workover_replace_180d = False
     if wall_mm is not None and wall_mm > 0.0:
+        gost_12pct_loss_mm = GOST_FIELD_THINNING_FRAC * wall_mm
+        gost_125pct_loss_mm = GOST_WALL_THINNING_FRAC * wall_mm
         if pred_rate_mm_yr is not None and math.isfinite(pred_rate_mm_yr) and pred_rate_mm_yr > 0.0:
             est_breakthrough_yr = wall_mm / max(float(pred_rate_mm_yr), 0.05)
+            est_12pct_days = (gost_12pct_loss_mm / max(float(pred_rate_mm_yr), 0.05)) * 365.0
+            next_workover_replace_180d = est_12pct_days <= NEXT_WORKOVER_HORIZON_DAYS
             if p_ml >= yellow_threshold and est_breakthrough_yr < 0.75:
                 delta_raw += 0.35
                 rapid_through_wall_flag = True
@@ -1292,6 +1306,10 @@ def evaluate_well_physics(
         "steel_ssc_class": steel_ssc_class,
         "top_section_susceptible": top_susceptible,
         "wall_mm": _round_opt(wall_mm, 2),
+        "gost_12pct_loss_mm": _round_opt(gost_12pct_loss_mm, 3),
+        "gost_125pct_loss_mm": _round_opt(gost_125pct_loss_mm, 3),
+        "est_12pct_days": _round_opt(est_12pct_days, 0),
+        "next_workover_replace_180d": "yes" if next_workover_replace_180d else "no",
         "effective_depth_m": _round_opt(effective_depth_m, 1),
         "rel_pump_depth": _round_opt(rel_pump_depth, 4),
         "q_oil_m3_day": _round_opt(q_oil_m3_day, 2),

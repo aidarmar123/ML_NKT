@@ -14,8 +14,14 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score  # noqa: E402
+import sys  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from src.physics import evaluate_physics_batch  # noqa: E402
 DOCS_PLOTS = ROOT / "docs" / "plots"
 ART_PLOTS = ROOT / "artifacts" / "plots"
 
@@ -388,6 +394,127 @@ def plot_regression_algorithms(reg_data: dict) -> Path:
     return _save_both(fig, "reg_algorithms_comparison.png")
 
 
+def plot_data_completeness() -> Path:
+    """Figure 4: Classification quality by effective data completeness/quality tiers (val+test, N=318)."""
+    rows = []
+    for part, pfile in [("validation", "artifacts/val_predictions.csv"), ("test", "artifacts/test_predictions.csv")]:
+        sp = pd.read_csv(ROOT / "data" / "splits" / f"{part}.csv", encoding="utf-8-sig")
+        pr = pd.read_csv(ROOT / pfile, encoding="utf-8-sig")
+        pa = evaluate_physics_batch(
+            sp,
+            pr["prob_corrosion"],
+            yellow_threshold=float(pr["threshold"].iloc[0]),
+            red_threshold=0.402,
+        )
+        non_diag = [
+            c
+            for c in sp.columns
+            if c
+            not in (
+                "№",
+                "Факты выявления коррозии НКТ на скважине",
+                "Зафиксированная скорость коррозии, мм/год",
+                "Группа прочности поврежденной НКТ",
+                "Тип повреждения",
+                "Степень достоверности данных по повреждениям",
+                "Отказы за весь период, кол-во",
+            )
+        ]
+        for i in range(len(sp)):
+            raw_comp = float(sp.iloc[i][non_diag].notna().mean()) * 100.0
+            n_issues = int(sp.iloc[i][non_diag].isna().sum())
+            p_wh = pd.to_numeric(sp.iloc[i]["Давление на устье, атм"], errors="coerce")
+            if pd.notna(p_wh) and p_wh <= 0.1:
+                n_issues += 1
+            co2_mg = pd.to_numeric(sp.iloc[i]["CО2, мг/л"], errors="coerce")
+            if sp.iloc[i]["Месторождение"] == "C02_276" and pd.notna(co2_mg) and abs(co2_mg - 100.0) < 1e-6:
+                n_issues += 1
+            if str(sp.iloc[i]["Толщина стенки НКТ, мм"]).strip() == "комб.":
+                n_issues += 1
+            if "water_ion_charge_imbalance" in pa[i].data_quality_warnings:
+                n_issues += 1
+            rows.append(
+                {
+                    "y": int(pr.iloc[i]["y_true"]),
+                    "p": float(pr.iloc[i]["prob_corrosion"]),
+                    "yp": int(pr.iloc[i]["pred_label"]),
+                    "raw_comp": raw_comp,
+                    "n_issues": n_issues,
+                }
+            )
+    df = pd.DataFrame(rows)
+
+    def _agg(groups):
+        out = []
+        for lbl, mask in groups:
+            sub = df[mask]
+            y, p, yp = sub["y"].to_numpy(), sub["p"].to_numpy(), sub["yp"].to_numpy()
+            out.append(
+                {
+                    "label": f"{lbl}\n(n={len(sub)}, y=1: {int(y.sum())})",
+                    "f1": float(f1_score(y, yp, zero_division=0)),
+                    "recall": float(recall_score(y, yp, zero_division=0)),
+                    "precision": float(precision_score(y, yp, zero_division=0)),
+                    "ap": float(average_precision_score(y, p)) if len(np.unique(y)) == 2 else 0.0,
+                    "auc": float(roc_auc_score(y, p)) if len(np.unique(y)) == 2 else 0.0,
+                }
+            )
+        return out
+
+    g_eff = _agg(
+        [
+            ("Q1: Высокое\n(≤1 замеч., ≥97%)", df["n_issues"] <= 1),
+            ("Q2: Среднее\n(2 замеч., ~95%)", df["n_issues"] == 2),
+            ("Q3: Заглушки\n(3 замеч., ~92%)", df["n_issues"] == 3),
+            ("Q4: Пропуски пасп.\n(≥4 замеч., <90%)", df["n_issues"] >= 4),
+        ]
+    )
+    g_raw = _agg(
+        [
+            ("0–1 пропуск NaN\n(≥97% заполнено)", df["raw_comp"] >= 97.0),
+            ("2 пропуска NaN\n(94.9% заполнено)", (df["raw_comp"] >= 94.0) & (df["raw_comp"] < 97.0)),
+            ("≥3 пропусков NaN\n(<94% заполнено)", df["raw_comp"] < 94.0),
+        ]
+    )
+
+    plt.rcParams.update({"font.size": 9.2, "axes.titlesize": 11, "axes.titleweight": "bold"})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 5.6), gridspec_kw={"width_ratios": [1.25, 1.0]})
+    fig.patch.set_facecolor("white")
+
+    for ax, data_g, title in (
+        (ax1, g_eff, "A. По эффективному качеству замеров (NaN + заглушки P_устье/CO₂/CBE)"),
+        (ax2, g_raw, "B. По доле заполненных полей без NaN (39 до-диагн. столбцов)"),
+    ):
+        x = np.arange(len(data_g))
+        w = 0.2
+        for idx, (k, name, col) in enumerate(
+            [("f1", "F1-score", NAVY), ("recall", "Recall", CRIMSON), ("ap", "PR-AUC", BLUE), ("auc", "ROC-AUC", TEAL)]
+        ):
+            vals = [d[k] for d in data_g]
+            off = (idx - 1.5) * w
+            ax.bar(x + off, vals, width=w, color=col, alpha=0.9, label=name)
+            if k in ("f1", "recall", "auc"):
+                for xi, vi in zip(x, vals):
+                    ax.text(xi + off, vi + 0.015, f"{vi:.2f}", ha="center", va="bottom", fontsize=7.4, fontweight="bold", color=col)
+        ax.set_xticks(x)
+        ax.set_xticklabels([d["label"] for d in data_g], fontsize=8.2)
+        ax.set_ylim(0.0, 1.12)
+        ax.set_ylabel("Значение метрики (Val + Test, N=318)")
+        ax.set_title(title)
+        ax.grid(axis="y", alpha=0.28)
+        ax.legend(loc="lower right", ncol=2, fontsize=8.0, framealpha=0.94)
+
+    fig.suptitle(
+        "Влияние полноты и достоверности входных данных на качество классификатора v5 (Val + Test, N=318)",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.99,
+        color=NAVY,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
+    return _save_both(fig, "cls_data_completeness.png")
+
+
 def main() -> None:
     cls_data = json.loads((ROOT / "artifacts" / "metrics.json").read_text(encoding="utf-8"))
     reg_data = json.loads((ROOT / "artifacts" / "regression" / "metrics.json").read_text(encoding="utf-8"))
@@ -395,8 +522,9 @@ def main() -> None:
     p1 = plot_classification_algorithms(cls_data)
     p2 = plot_folds_cm_and_modes(cls_data)
     p3 = plot_regression_algorithms(reg_data)
+    p4 = plot_data_completeness()
     print("Generated charts:")
-    for p in (p1, p2, p3):
+    for p in (p1, p2, p3, p4):
         print(f"  - {p}")
 
 

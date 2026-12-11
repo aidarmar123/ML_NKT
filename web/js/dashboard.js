@@ -179,6 +179,7 @@ function normalizePrediction(record) {
     wallThicknessMm: toNumber(record.wall_thickness_mm),
     gost125LossMm: toNumber(record.gost_125_loss_mm),
     gost125Days: toNumber(record.gost_125_days),
+    dataCompletenessPct: toNumber(record.data_completeness_pct),
     tempRes: toNumber(record.temp_res_c),
     tempWh: toNumber(record.temp_wh_ramey_c),
     waterCut: toNumber(record.water_cut),
@@ -225,6 +226,7 @@ function getRowMetrics(row) {
     wallThicknessMm: p ? p.wallThicknessMm : null,
     gost125LossMm: p ? p.gost125LossMm : null,
     gost125Days: p ? p.gost125Days : null,
+    dataCompletenessPct: p ? p.dataCompletenessPct : null,
     tempRes: p ? p.tempRes : null,
     tempWh: p ? p.tempWh : null,
     waterCut: p ? p.waterCut : null,
@@ -1001,8 +1003,11 @@ export function openWellModal(rowIndex) {
   const rbiNote = m.elevatedByRbi
     ? ' <span class="rbi-tag">Повышен RBI</span>'
     : '';
+  const compNote = m.dataCompletenessPct !== null
+    ? ` <span class="rbi-tag" title="Доля заполненных входных параметров скважины">Полнота данных: ${Math.round(m.dataCompletenessPct)}%</span>`
+    : '';
 
-  $('modalWellTitle').textContent = `Скважина ${row.well}`;
+  $('modalWellTitle').innerHTML = `Скважина ${escapeHtml(row.well)}${compNote}`;
   $('modalWellBody').innerHTML = `
     <div class="detail-grid">
       <div class="detail-item"><span>Месторождение</span><strong>${escapeHtml(row.field)}</strong></div>
