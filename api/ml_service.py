@@ -35,8 +35,13 @@ from scripts.prepare_classification import (
     WELL,
 )
 from src.data import CL, NUMERIC_FEATURES, PH, TEMP, prepare_feature_frame
-from src.physics import evaluate_physics_batch
 from src.predict import build_prediction_frame
+
+try:
+    from src.physics import evaluate_physics_batch
+    PHYSICS_AVAILABLE = True
+except ImportError:
+    PHYSICS_AVAILABLE = False
 
 try:
     from scripts.prepare_regression import REG_CATS, REG_NUMERIC
@@ -310,6 +315,7 @@ def get_health_info() -> dict[str, Any]:
         "reg_model_loaded": model_state["reg_loaded"],
         "reg_model_path": model_state["reg_path"],
         "reg_error": model_state["reg_error"],
+        "physics_available": PHYSICS_AVAILABLE,
         "similarity_loaded": similar_well_index.loaded,
         "similarity_reference_count": int(len(similar_well_index.Z_ref_)) if similar_well_index.loaded else 0,
         "similarity_threshold": SIMILARITY_THRESHOLD,
@@ -323,9 +329,52 @@ def get_health_info() -> dict[str, Any]:
     }
 
 
-def parse_top_factors(explanation: str) -> list[dict[str, Any]]:
+def _format_feature_value(feature_name: str, val: Any) -> str | None:
+    if val is None or (isinstance(val, float) and not np.isfinite(val)):
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or s.lower() in EMPTY_TOKENS:
+            return None
+        return s
+
+    num = _safe_float(val)
+    if num is None:
+        return str(val).strip() or None
+
+    fl = feature_name.lower()
+    if "%" in fl or "обводн" in fl:
+        return f"{num:.1f}%"
+    if "температур" in fl or "ос" in fl or "°c" in fl or "°с" in fl:
+        return f"{num:.1f} °C"
+    if any(k in fl for k in ("so4", "cl-", "cl ", "hco3", "ca2", "mg2", "na+", "fe", "h2s", "co2", "минерал", "мг/л")):
+        return f"{num:.1f} мг/л" if abs(num) < 10 else f"{num:.0f} мг/л"
+    if "м3/сут" in fl or "м³/сут" in fl or "дебит" in fl:
+        return f"{num:.1f} м³/сут"
+    if "кг/м3" in fl or "плотност" in fl:
+        return f"{num:.0f} кг/м³"
+    if "мм" in fl or "диаметр" in fl or "толщин" in fl:
+        return f"{num:.1f} мм"
+    if fl.endswith(", м") or "глубин" in fl:
+        return f"{num:.0f} м"
+    if "атм" in fl or "давлен" in fl:
+        return f"{num:.1f} атм"
+    if abs(num) >= 100:
+        return f"{num:.0f}"
+    return f"{num:.2f}".rstrip("0").rstrip(".")
+
+
+def parse_top_factors(
+    explanation: str,
+    row_values: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     if not explanation:
         return []
+    norm_lookup: dict[str, Any] = {}
+    if row_values:
+        for k, v in row_values.items():
+            norm_lookup[str(k).strip().lower()] = v
+
     factors: list[dict[str, Any]] = []
     for part in str(explanation).split(";"):
         chunk = part.strip()
@@ -333,9 +382,27 @@ def parse_top_factors(explanation: str) -> list[dict[str, Any]]:
             continue
         match = FACTOR_RE.match(chunk)
         if match:
-            factors.append({"feature": match.group(1).strip(), "shap_value": float(match.group(2))})
+            feat = match.group(1).strip()
+            shap_val: float | None = float(match.group(2))
         else:
-            factors.append({"feature": chunk, "shap_value": None})
+            feat = chunk
+            shap_val = None
+
+        raw_val = None
+        if row_values is not None:
+            if feat in row_values:
+                raw_val = row_values[feat]
+            else:
+                raw_val = norm_lookup.get(feat.lower())
+
+        disp_val = _format_feature_value(feat, raw_val)
+        factors.append(
+            {
+                "feature": feat,
+                "shap_value": shap_val,
+                "display_value": disp_val,
+            }
+        )
     return factors
 
 
@@ -525,6 +592,7 @@ def preprocess_raw_dataframe(
         if "Факты выявления коррозии НКТ на скважине" in df.columns
         else np.nan
     )
+    meta["data_completeness"] = (cls_df.notna().mean(axis=1) * 100.0).round(1)
     return X_cls, wells, meta, X_reg, warnings, df
 
 
@@ -549,6 +617,7 @@ def run_inference(
     X_reg: pd.DataFrame | None = None,
     warnings: list[str] | None = None,
     df_raw: pd.DataFrame | None = None,
+    df_physics: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     if not model_state["loaded"] or model_state["artifact"] is None:
         raise HTTPException(
@@ -594,34 +663,43 @@ def run_inference(
             warn_list.append(f"Не удалось рассчитать скорость коррозии (регрессия): {exc}")
 
     # Deterministic physical RBI layer (src/physics.py)
+    raw_source = df_raw if df_raw is not None else df_physics
     phys_list = None
-    try:
-        raw_for_phys = df_raw if df_raw is not None else X_cls
-        pred_rates = reg_df["pred_rate_mm_yr"] if (reg_df is not None and "pred_rate_mm_yr" in reg_df.columns) else None
-        pred_p90s = reg_df["pred_p90_mm_yr"] if (reg_df is not None and "pred_p90_mm_yr" in reg_df.columns) else None
-        phys_list = evaluate_physics_batch(
-            df_raw=raw_for_phys,
-            probs=pred_df["prob_corrosion"],
-            yellow_threshold=threshold,
-            red_threshold=red_threshold,
-            pred_rates=pred_rates,
-            pred_p90s=pred_p90s,
-        )
-    except Exception as exc:  # noqa: BLE001
-        phys_list = None
-        warn_list.append(f"Физический RBI-слой пропущен: {exc}")
+    if PHYSICS_AVAILABLE:
+        try:
+            raw_for_phys = raw_source if raw_source is not None else X_cls
+            pred_rates = reg_df["pred_rate_mm_yr"] if (reg_df is not None and "pred_rate_mm_yr" in reg_df.columns) else None
+            pred_p90s = reg_df["pred_p90_mm_yr"] if (reg_df is not None and "pred_p90_mm_yr" in reg_df.columns) else None
+            phys_list = evaluate_physics_batch(
+                df_raw=raw_for_phys,
+                probs=pred_df["prob_corrosion"],
+                yellow_threshold=threshold,
+                red_threshold=red_threshold,
+                pred_rates=pred_rates,
+                pred_p90s=pred_p90s,
+            )
+        except Exception as exc:  # noqa: BLE001
+            phys_list = None
+            warn_list.append(f"Физический RBI-слой пропущен: {exc}")
 
     # Vectorized similar-wells lookup against reference DB (N=1059)
     sim_list = similar_well_index.query_batch(X_cls, wells, top_k=5, threshold=SIMILARITY_THRESHOLD)
 
     records: list[dict[str, Any]] = []
-    for idx, row in pred_df.iterrows():
+    for pos, (idx, row) in enumerate(pred_df.iterrows()):
         prob_ml = float(row["prob_corrosion"])
         explanation = str(row["top_features_explanation"])
         m_depth = meta.at[idx, "depth"]
         m_wall = meta.at[idx, "wall_mm"]
         m_rate = meta.at[idx, "rate"]
         m_fact = meta.at[idx, "fact_corrosion"]
+        m_comp = meta.at[idx, "data_completeness"] if "data_completeness" in meta.columns else np.nan
+        phys = phys_list[pos].to_dict() if phys_list is not None else {}
+        row_vals = X_cls.loc[idx].to_dict()
+        if raw_source is not None and pos < len(raw_source):
+            for k, v in raw_source.iloc[pos].to_dict().items():
+                if k not in row_vals or pd.isna(row_vals[k]):
+                    row_vals[k] = v
 
         pred_rate = None
         pred_p10 = None
@@ -647,7 +725,7 @@ def run_inference(
         t_wh_ramey = None
 
         if phys_list is not None:
-            pa = phys_list[idx]
+            pa = phys_list[pos]
             rbi_zone = str(pa.failure_risk_zone)
             rbi_adjusted_pof = float(pa.adjusted_pof_score)
             rbi_cof_level = str(pa.cof_level)
@@ -675,7 +753,7 @@ def run_inference(
         )
 
         # Per-well data completeness (% non-empty across pre-diagnostic input columns)
-        row_raw = df_raw.iloc[idx] if df_raw is not None else X_cls.iloc[idx]
+        row_raw = raw_source.iloc[pos] if raw_source is not None else X_cls.iloc[pos]
         non_diag_cols = [
             c for c in row_raw.index
             if c not in (
@@ -709,9 +787,11 @@ def run_inference(
 
         records.append(
             {
+                **phys,
                 "row_index": int(row["row_index"]),
                 WELL: str(row[WELL]),
                 "prob_corrosion": prob_ml,
+                "prob_corrosion_ml": prob_ml,
                 "adjusted_pof_score": round(rbi_adjusted_pof, 4),
                 "risk_index_score": risk_index_score,
                 "pred_label": int(row["pred_label"]),
@@ -733,7 +813,7 @@ def run_inference(
                 "data_quality_warnings": rbi_warnings,
                 "recommendation": final_rec,
                 "top_features_explanation": explanation,
-                "top_factors": parse_top_factors(explanation),
+                "top_factors": parse_top_factors(explanation, row_vals),
                 "pred_rate_mm_yr": pred_rate,
                 "pred_p10_mm_yr": pred_p10,
                 "pred_p90_mm_yr": pred_p90,
@@ -742,7 +822,13 @@ def run_inference(
                 "wall_thickness_mm": wall_val,
                 "gost_125_loss_mm": gost_125_loss_mm,
                 "gost_125_days": gost_125_days,
+                "est_inspection_interval_days": (
+                    int(round(0.5 * 0.12 * wall_val / pred_rate * 365.0))
+                    if (wall_val and wall_val > 0 and pred_rate and pred_rate > 0)
+                    else None
+                ),
                 "data_completeness_pct": data_completeness_pct,
+                "data_completeness": data_completeness_pct if pd.isna(m_comp) else float(m_comp),
                 "temp_res_c": temp_res,
                 "temp_wh_ramey_c": t_wh_ramey,
                 "water_cut": water_cut,
@@ -752,7 +838,7 @@ def run_inference(
                 "depth": None if pd.isna(m_depth) else float(m_depth),
                 "rate": None if pd.isna(m_rate) else float(m_rate),
                 "fact_corrosion": None if pd.isna(m_fact) else int(m_fact),
-                "similar_wells": sim_list[idx],
+                "similar_wells": sim_list[pos],
             }
         )
 
@@ -817,6 +903,7 @@ def run_inference(
         "model_loaded": True,
         "reg_model_loaded": reg_df is not None,
         "physics_loaded": phys_list is not None,
+        "physics_enabled": phys_list is not None,
         "similarity_loaded": similar_well_index.loaded,
         "count": len(records),
         "threshold": threshold,

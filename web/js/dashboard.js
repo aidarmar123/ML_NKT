@@ -9,6 +9,7 @@ import {
   renderRunsTrendChart,
   renderShapChart,
   renderTemperatureCorrosionChart,
+  renderTopRiskWellsChart,
 } from './charts.js';
 
 const $ = id => document.getElementById(id);
@@ -27,6 +28,21 @@ const ZONE_META = {
   medium: { label: 'Средний', priority: '3-й приоритет (наблюдение)', pill: 'pill-yellow', riskClass: 'risk-yellow', fill: 'fill-yellow', order: 3 },
   low: { label: 'Низкий', priority: '4-й приоритет (штатный)', pill: 'pill-green', riskClass: 'risk-green', fill: 'fill-green', order: 4 },
   unknown: { label: 'Нет оценки', priority: '—', pill: 'pill-muted', riskClass: '', fill: '', order: 5 },
+};
+
+const COF_LABELS = {
+  catastrophic: 'Катастрофический',
+  high: 'Высокий',
+  medium: 'Средний',
+  low: 'Низкий',
+};
+
+const PHYSICS_STATUS_LABELS = {
+  full: 'полный расчёт',
+  partial: 'частичные данные',
+  minimal_cls_only: 'базовый расчёт',
+  minimal: 'базовый расчёт',
+  active: 'активен',
 };
 
 const DQ_LABELS = {
@@ -68,6 +84,7 @@ export const state = {
   },
   sort: { key: 'rank', dir: 'asc' },
   selectedField: 'all',
+  top20Only: false,
   fieldOptions: [],
   acActiveIndex: -1,
   page: 1,
@@ -114,18 +131,19 @@ export function showValidationBanner(type, message) {
   el.hidden = false;
 }
 
-function normalizeZone(rawZone, predLabel, prob, threshold, redThreshold, criticalThreshold) {
+function normalizeZone(rawZone, predLabel, prob, threshold, redThreshold, criticalThreshold, riskOverrideApplied = false) {
   if (rawZone !== undefined && rawZone !== null && String(rawZone).trim() !== '') {
     const z = String(rawZone).toLowerCase().trim();
-    if (z.includes('crit') || z.includes('крит')) return 'critical';
+    if (z.includes('crit') || z.includes('крит') || z.includes('purple')) return 'critical';
     if (z.includes('high') || z.includes('red') || z.includes('высок') || z.includes('красн')) return 'high';
     if (z.includes('med') || z.includes('yellow') || z.includes('сред') || z.includes('жёлт') || z.includes('желт')) return 'medium';
     if (z.includes('low') || z.includes('green') || z.includes('низ') || z.includes('зел')) return 'low';
   }
-  if (prob !== null) {
-    const tCrit = criticalThreshold ?? 0.52;
-    const tHi = redThreshold ?? 0.38;
-    const tMed = threshold ?? 0.25;
+  if (riskOverrideApplied) return 'critical';
+  if (prob !== null && prob !== undefined) {
+    const tCrit = criticalThreshold ?? 0.5173;
+    const tHi = redThreshold ?? 0.402;
+    const tMed = threshold ?? 0.255;
     if (prob >= tCrit) return 'critical';
     if (prob >= tHi) return 'high';
     if (prob >= tMed) return 'medium';
@@ -140,37 +158,75 @@ function normalizePrediction(record) {
   const well = record['Cкважина'] ?? record['Скважина'] ?? record.well;
   if (well === undefined || well === null || String(well).trim() === '') return null;
 
-  let prob = toNumber(record.prob_corrosion);
-  if (prob !== null && prob > 1) prob /= 100;
-  if (prob !== null) prob = Math.max(0, Math.min(1, prob));
+  let mlProb = toNumber(record.prob_corrosion_ml ?? record.prob_corrosion);
+  if (mlProb !== null && mlProb > 1) mlProb /= 100;
+  if (mlProb !== null) mlProb = Math.max(0, Math.min(1, mlProb));
+
+  let adjustedPof = toNumber(record.adjusted_pof_score);
+  if (adjustedPof !== null && adjustedPof > 1) adjustedPof /= 100;
+  if (adjustedPof !== null) adjustedPof = Math.max(0, Math.min(1, adjustedPof));
+
+  const hasPhysics = Boolean(record.failure_risk_zone || record.rbi_zone || record.physics_status || adjustedPof !== null);
+  const prob = mlProb !== null ? mlProb : adjustedPof;
 
   const predLabel = toNumber(record.pred_label);
   const threshold = toNumber(record.threshold);
   const redThreshold = toNumber(record.red_threshold);
   const criticalThreshold = toNumber(record.critical_threshold);
   const rank = toNumber(record.risk_rank);
-  const zone = normalizeZone(record.risk_zone, predLabel, prob, threshold, redThreshold, criticalThreshold);
+
+  // Physical RBI fields (src/physics.py)
+  const physicsDeltaLogit = toNumber(record.physics_delta_logit);
+  const cofLevel = record.cof_level ? String(record.cof_level).trim().toLowerCase() : '';
+  const cofScore = toNumber(record.cof_score);
+  const cofDrivers = Array.isArray(record.cof_drivers)
+    ? record.cof_drivers
+    : (record.cof_drivers ? String(record.cof_drivers).split(';').map(s => s.trim()).filter(Boolean) : []);
+  const riskOverrideApplied = Boolean(record.risk_override_applied);
+  const overrideReason = record.override_reason ? String(record.override_reason).trim() : '';
+  const feco3ProtectionApplied = Boolean(record.feco3_protection_applied);
+  const physicsStatus = record.physics_status ? String(record.physics_status).trim().toLowerCase() : '';
+  const dataQualityWarnings = Array.isArray(record.data_quality_warnings)
+    ? record.data_quality_warnings
+    : (record.data_quality_warnings ? String(record.data_quality_warnings).split(';').map(s => s.trim()).filter(Boolean) : []);
+  const triggeredMechanisms = Array.isArray(record.triggered_mechanisms)
+    ? record.triggered_mechanisms
+    : (record.triggered_mechanisms
+      ? String(record.triggered_mechanisms).split(';').map(s => s.trim()).filter(Boolean).map(code => ({ code, priority: '', summary_ru: code }))
+      : []);
+
+  const mlZone = normalizeZone(record.ml_risk_zone, predLabel, mlProb, threshold, redThreshold, criticalThreshold, false);
+  const zone = normalizeZone(record.risk_zone || record.failure_risk_zone, predLabel, prob, threshold, redThreshold, criticalThreshold, riskOverrideApplied);
 
   return {
     well: String(well).trim(),
     prob,
-    adjustedPof: toNumber(record.adjusted_pof_score),
+    mlProb,
+    adjustedPof,
     riskIndexScore: toNumber(record.risk_index_score),
+    hasPhysics,
     predLabel,
     threshold,
     redThreshold,
     criticalThreshold,
     rank,
     zone,
+    mlZone,
     priorityLabelRu: record.priority_label_ru || (ZONE_META[zone]?.priority ?? '—'),
     elevatedByRbi: Boolean(record.elevated_by_rbi),
-    cofLevel: record.cof_level || null,
-    overrideReason: record.override_reason || null,
-    triggeredMechanisms: Array.isArray(record.triggered_mechanisms) ? record.triggered_mechanisms : [],
-    dataQualityWarnings: Array.isArray(record.data_quality_warnings) ? record.data_quality_warnings : [],
+    physicsDeltaLogit,
+    cofLevel,
+    cofScore,
+    cofDrivers,
+    riskOverrideApplied,
+    overrideReason,
+    feco3ProtectionApplied,
+    physicsStatus,
+    triggeredMechanisms,
+    dataQualityWarnings,
     explanation: String(record.top_features_explanation ?? '').trim(),
     topFactors: Array.isArray(record.top_factors) ? record.top_factors : [],
-    recommendation: String(record.recommendation || RECOMMENDATIONS[zone] || '').trim(),
+    recommendation: String(record.recommendation || record.engineering_recommendation || RECOMMENDATIONS[zone] || '').trim(),
     predRate: toNumber(record.pred_rate_mm_yr),
     predP10: toNumber(record.pred_p10_mm_yr),
     predP90: toNumber(record.pred_p90_mm_yr),
@@ -179,7 +235,8 @@ function normalizePrediction(record) {
     wallThicknessMm: toNumber(record.wall_thickness_mm),
     gost125LossMm: toNumber(record.gost_125_loss_mm),
     gost125Days: toNumber(record.gost_125_days),
-    dataCompletenessPct: toNumber(record.data_completeness_pct),
+    estInspectionIntervalDays: toNumber(record.est_inspection_interval_days),
+    dataCompletenessPct: toNumber(record.data_completeness_pct ?? record.data_completeness),
     tempRes: toNumber(record.temp_res_c),
     tempWh: toNumber(record.temp_wh_ramey_c),
     waterCut: toNumber(record.water_cut),
@@ -196,11 +253,27 @@ function getRowMetrics(row) {
   const isRatePredicted = Boolean(p && p.predRate !== null);
   const displayRate = isRatePredicted ? p.predRate : null;
   const pct = p && p.prob !== null ? Math.round(p.prob * 1000) / 10 : null;
+  const mlRiskPct = p && p.mlProb !== null ? Math.round(p.mlProb * 1000) / 10 : pct;
+  const adjPofPct = p && p.adjustedPof !== null ? Math.round(p.adjustedPof * 1000) / 10 : null;
   const zone = p ? p.zone : 'unknown';
   const z = ZONE_META[zone] || ZONE_META.unknown;
 
   return {
     riskPct: pct,
+    mlRiskPct,
+    adjPofPct,
+    hasPhysics: Boolean(p && p.hasPhysics),
+    mlZone: p ? p.mlZone : 'unknown',
+    physicsDeltaLogit: p ? p.physicsDeltaLogit : null,
+    cofLevel: p ? (p.cofLevel || '') : '',
+    cofScore: p ? p.cofScore : null,
+    cofDrivers: p ? (p.cofDrivers || []) : [],
+    riskOverrideApplied: Boolean(p && p.riskOverrideApplied),
+    overrideReason: p ? (p.overrideReason || '') : '',
+    feco3ProtectionApplied: Boolean(p && p.feco3ProtectionApplied),
+    physicsStatus: p ? (p.physicsStatus || '') : '',
+    dataQualityWarnings: p ? (p.dataQualityWarnings || []) : [],
+    triggeredMechanisms: p ? (p.triggeredMechanisms || []) : [],
     zone,
     statusLabel: z.label,
     priorityLabel: (p && p.priorityLabelRu) || z.priority,
@@ -210,10 +283,6 @@ function getRowMetrics(row) {
     zoneOrder: z.order,
     rank: p ? p.rank : null,
     elevatedByRbi: Boolean(p && p.elevatedByRbi),
-    cofLevel: p ? p.cofLevel : null,
-    overrideReason: p ? p.overrideReason : null,
-    triggeredMechanisms: p ? p.triggeredMechanisms : [],
-    dataQualityWarnings: p ? p.dataQualityWarnings : [],
     explanation: p ? p.explanation : '',
     topFactors: p ? (p.topFactors || []) : [],
     recommendation: (p && p.recommendation) || RECOMMENDATIONS[zone] || RECOMMENDATIONS.unknown,
@@ -226,6 +295,7 @@ function getRowMetrics(row) {
     wallThicknessMm: p ? p.wallThicknessMm : null,
     gost125LossMm: p ? p.gost125LossMm : null,
     gost125Days: p ? p.gost125Days : null,
+    estInspectionIntervalDays: p ? p.estInspectionIntervalDays : null,
     dataCompletenessPct: p ? p.dataCompletenessPct : null,
     tempRes: p ? p.tempRes : null,
     tempWh: p ? p.tempWh : null,
@@ -258,6 +328,7 @@ export function applyRunPayload(payload, fallbackFilename = '') {
       well: norm ? norm.well : `row_${idx}`,
       field: String(rec.field ?? '—').trim() || '—',
       depth: toNumber(rec.depth),
+      dataCompleteness: toNumber(rec.data_completeness),
       prediction: norm,
     };
   });
@@ -640,35 +711,62 @@ function renderKPIsAndDonut() {
 function renderFieldBars(containerId, limit) {
   const container = $(containerId);
   if (!container) return;
+  const card = container.closest('.card');
+  const grid = card ? card.closest('.analytics-grid') : null;
+
   if (!state.rows.length) {
+    if (card) card.hidden = false;
+    if (grid) grid.classList.remove('single-col');
     container.innerHTML = '<div class="empty-mini">Нет загруженных данных</div>';
     return;
   }
 
   const map = new Map();
   state.rows.forEach(row => {
-    const f = row.field || '—';
-    if (!map.has(f)) map.set(f, { field: f, total: 0, crit: 0, high: 0 });
+    const f = (row.field || '').trim();
+    if (!f || f === '—') return;
+    if (!map.has(f)) map.set(f, { field: f, total: 0, critical: 0, high: 0, medium: 0, low: 0 });
     const item = map.get(f);
     item.total += 1;
     const z = getRowMetrics(row).zone;
-    if (z === 'critical') item.crit += 1;
+    if (z === 'critical') item.critical += 1;
     else if (z === 'high') item.high += 1;
+    else if (z === 'medium') item.medium += 1;
+    else if (z === 'low') item.low += 1;
   });
 
+  // Hide card cleanly when uploaded file has no "Месторождение" column (e.g. classification/test.csv)
+  if (map.size === 0) {
+    if (card) card.hidden = true;
+    if (grid) grid.classList.add('single-col');
+    return;
+  }
+
+  if (card) card.hidden = false;
+  if (grid) grid.classList.remove('single-col');
+
   const sorted = [...map.values()]
-    .sort((a, b) => ((b.crit + b.high) / b.total) - ((a.crit + a.high) / a.total) || (b.crit + b.high) - (a.crit + a.high))
+    .sort((a, b) => ((b.critical * 1.5 + b.high + b.medium * 0.5) / b.total) - ((a.critical * 1.5 + a.high + a.medium * 0.5) / a.total) || (b.critical + b.high) - (a.critical + a.high))
     .slice(0, limit);
 
   container.innerHTML = sorted.map(item => {
-    const bad = item.crit + item.high;
-    const pct = Math.round((bad / item.total) * 100);
-    const fillClass = item.crit > 0 && pct >= 40 ? 'fill-critical' : pct >= 35 ? 'fill-red' : pct >= 15 ? 'fill-yellow' : 'fill-green';
+    const critPct = (item.critical / item.total) * 100;
+    const hiPct = (item.high / item.total) * 100;
+    const medPct = (item.medium / item.total) * 100;
+    const lowPct = (item.low / item.total) * 100;
+    const hiCount = item.critical + item.high;
+    const probPct = Math.round(((hiCount + item.medium) / item.total) * 100);
+    const titleTip = `${item.field}: критический ${item.critical}, высокий ${item.high}, средний ${item.medium}, низкий ${item.low} (всего ${item.total})`;
     return `
-      <div class="bar-row">
-        <span class="bar-label" title="${escapeHtml(item.field)}">${escapeHtml(item.field)}</span>
-        <div class="bar-track"><div class="bar-fill ${fillClass}" style="width: ${pct}%"></div></div>
-        <span class="bar-val mono">${bad}/${item.total} (${pct}%)</span>
+      <div class="bar-row bar-row-detailed" title="${escapeHtml(titleTip)}">
+        <span class="bar-label">${escapeHtml(item.field)}</span>
+        <div class="bar-track bar-track-stacked">
+          ${critPct > 0 ? `<div class="bar-seg seg-purple" style="width:${critPct.toFixed(1)}%"></div>` : ''}
+          ${hiPct > 0 ? `<div class="bar-seg seg-red" style="width:${hiPct.toFixed(1)}%"></div>` : ''}
+          ${medPct > 0 ? `<div class="bar-seg seg-yellow" style="width:${medPct.toFixed(1)}%"></div>` : ''}
+          ${lowPct > 0 ? `<div class="bar-seg seg-green" style="width:${lowPct.toFixed(1)}%"></div>` : ''}
+        </div>
+        <span class="bar-val mono"><b class="risk-critical">${item.critical}</b>/<b class="risk-red">${item.high}</b>/${item.total} (${probPct}%)</span>
       </div>
     `;
   }).join('');
@@ -691,6 +789,9 @@ function buildChartItems() {
       predP90: m.predP90,
       tempRes: m.tempRes,
       tempWh: m.tempWh,
+      cofScore: m.cofScore,
+      cofLevel: m.cofLevel,
+      riskOverrideApplied: m.riskOverrideApplied,
       topFactors: m.topFactors,
     };
   });
@@ -723,15 +824,52 @@ function renderAllCharts() {
 
   renderProbabilityHistogram($('probHistogramChart'), items, thr, redThr, critThr);
 
+  // 1. Risk Matrix Scatter (Rate -> Depth -> RBI CoF; hide card if none available)
+  const scatterBox = $('riskMatrixChart');
+  const scatterCard = scatterBox ? scatterBox.closest('.card') : null;
+  const topGrid = scatterCard ? scatterCard.closest('.analytics-grid') : null;
+  const scatterRes = renderRiskMatrixScatter(scatterBox, items, state.hasRegression, openWellModal);
+
   const scatterSub = $('scatterSub');
-  if (scatterSub) {
-    scatterSub.textContent = state.hasRegression
+  if (scatterSub && scatterRes.rendered) {
+    scatterSub.textContent = scatterRes.mode === 'rate'
       ? 'Вероятность наличия коррозии (%) × Скорость коррозии (мм/год)'
-      : 'Вероятность наличия коррозии (%) × Глубина скважины (м)';
+      : scatterRes.mode === 'depth'
+        ? 'Вероятность наличия коррозии (%) × Глубина скважины (м)'
+        : 'Матрица RBI: Вероятность коррозии (%) × Последствия CoF';
   }
-  renderRiskMatrixScatter($('riskMatrixChart'), items, state.hasRegression, openWellModal);
+  if (scatterCard) {
+    const hideScatter = state.rows.length > 0 && !scatterRes.rendered;
+    scatterCard.hidden = hideScatter;
+    if (topGrid) topGrid.classList.toggle('single-col', hideScatter);
+  }
+
   renderTemperatureCorrosionChart($('tempCorrosionChart'), items, openWellModal);
-  renderRateIntervalChart($('rateIntervalChart'), items, openWellModal);
+
+  // 2. Rate Interval Chart (p10-p90) OR Top-10 Highest Risk Wells when regression is skipped
+  const rateBox = $('rateIntervalChart');
+  const rateCard = rateBox ? rateBox.closest('.card') : null;
+  const rateTitle = rateCard ? rateCard.querySelector('.card-head h2') : null;
+  const rateSub = rateCard ? rateCard.querySelector('.card-head .card-sub') : null;
+  const rateBadge = rateCard ? rateCard.querySelector('.card-head .badge') : null;
+  const hasRates = state.hasRegression && items.some(x => x.isRatePredicted && x.displayRate !== null);
+
+  if (hasRates) {
+    if (rateTitle) rateTitle.textContent = 'Прогноз скорости коррозии (p10–p90)';
+    if (rateSub) rateSub.textContent = 'Топ-10 скважин с 80%-м доверительным интервалом';
+    if (rateBadge) rateBadge.textContent = 'Range Chart';
+    renderRateIntervalChart(rateBox, items, openWellModal);
+  } else if (state.rows.length > 0) {
+    if (rateTitle) rateTitle.textContent = 'Топ-10 скважин с наибольшим риском';
+    if (rateSub) rateSub.textContent = 'Приоритетный список на диагностику (клик → карточка)';
+    if (rateBadge) rateBadge.textContent = 'Топ риска';
+    renderTopRiskWellsChart(rateBox, items, openWellModal);
+  } else {
+    if (rateTitle) rateTitle.textContent = 'Прогноз скорости коррозии (p10–p90)';
+    if (rateSub) rateSub.textContent = 'Топ-10 скважин с 80%-м доверительным интервалом';
+    if (rateBadge) rateBadge.textContent = 'Range Chart';
+    renderRateIntervalChart(rateBox, items, openWellModal);
+  }
   renderGlobalShapChart(items);
 }
 
@@ -758,7 +896,12 @@ function renderTop20Table() {
     const rateHtml = m.isRatePredicted
       ? `${m.displayRate.toFixed(2)}` + (m.predP10 !== null && m.predP90 !== null ? ` <span style="color:var(--text-muted);font-size:10px">[${m.predP10.toFixed(1)}–${m.predP90.toFixed(1)}]</span>` : '')
       : '—';
-    const rbiTag = m.elevatedByRbi ? '<span class="rbi-tag" title="Приоритет повышен физическим RBI-слоем">RBI↑</span>' : '';
+    const rbiTag = m.riskOverrideApplied
+      ? '<span class="p0-badge" title="Активирован физический P0 Safety Override">P0</span>'
+      : (m.elevatedByRbi ? '<span class="rbi-tag" title="Приоритет повышен физическим RBI-слоем">RBI↑</span>' : '');
+    const factorsStr = (m.topFactors && m.topFactors.length)
+      ? m.topFactors.map(f => f.display_value ? `${f.feature}: ${f.display_value}` : f.feature).join('; ')
+      : (m.explanation || '—');
     return `
       <tr data-row-index="${row.index}">
         <td class="mono"><b>#${m.rank ?? '—'}</b></td>
@@ -768,7 +911,7 @@ function renderTop20Table() {
         <td class="mono">${rateHtml}</td>
         <td><span class="pill ${m.pillClass}">${m.statusLabel}</span>${rbiTag}</td>
         <td style="font-size:11.5px">${escapeHtml(m.priorityLabel)}</td>
-        <td class="factors-cell" title="${escapeHtml(m.explanation)}">${escapeHtml(m.explanation || '—')}</td>
+        <td class="factors-cell" title="${escapeHtml(factorsStr)}">${escapeHtml(factorsStr)}</td>
       </tr>
     `;
   }).join('');
@@ -805,7 +948,7 @@ function getFilteredSortedRows() {
     }
   });
 
-  return filtered;
+  return state.top20Only ? filtered.slice(0, 20) : filtered;
 }
 
 export function renderTable() {
@@ -835,8 +978,12 @@ export function renderTable() {
     const rankStr = m.rank !== null ? `#${m.rank}` : '—';
     const riskStr = m.riskPct !== null ? `${m.riskPct}%` : '—';
     const depthStr = row.depth !== null ? row.depth.toLocaleString('ru-RU') : '—';
-    const factorsStr = m.explanation || '—';
-    const rbiTag = m.elevatedByRbi ? '<span class="rbi-tag" title="Приоритет повышен физическим RBI-слоем">RBI↑</span>' : '';
+    const factorsStr = (m.topFactors && m.topFactors.length)
+      ? m.topFactors.map(f => f.display_value ? `${f.feature}: ${f.display_value}` : f.feature).join('; ')
+      : (m.explanation || '—');
+    const rbiTag = m.riskOverrideApplied
+      ? '<span class="p0-badge" title="Активирован физический P0 Safety Override">P0</span>'
+      : (m.elevatedByRbi ? '<span class="rbi-tag" title="Приоритет повышен физическим RBI-слоем">RBI↑</span>' : '');
 
     let rateHtml = '—';
     if (m.isRatePredicted) {
@@ -889,8 +1036,13 @@ function renderFactorChipsHtml(factors, rawExplanation) {
     return `<div class="factor-chips">${factors.map(f => {
       const val = f.shap_value;
       const cls = val === null || val === undefined ? '' : (val >= 0 ? 'pos' : 'neg');
-      const valStr = val === null || val === undefined ? '' : ` <b class="mono">${val >= 0 ? '+' : ''}${val.toFixed(3)}</b>`;
-      return `<span class="factor-chip ${cls}">${escapeHtml(f.feature)}${valStr}</span>`;
+      const valStr = f.display_value
+        ? `: <b class="mono">${escapeHtml(f.display_value)}</b>`
+        : (val === null || val === undefined ? '' : ` <b class="mono">${val >= 0 ? '+' : ''}${val.toFixed(3)}</b>`);
+      const tip = val !== null && val !== undefined
+        ? `Вклад SHAP: ${val >= 0 ? '+' : ''}${val.toFixed(3)} (${val >= 0 ? 'повышает риск' : 'снижает риск'})`
+        : '';
+      return `<span class="factor-chip ${cls}" title="${escapeHtml(tip)}">${escapeHtml(f.feature)}${valStr}</span>`;
     }).join('')}</div>`;
   }
   return `<p>${escapeHtml(rawExplanation || '—')}</p>`;
@@ -969,21 +1121,9 @@ export function openWellModal(rowIndex) {
          </div>
          <div style="font-size:12.5px">
            Допустимое утонение (12,5%): <strong class="mono">${m.gost125LossMm} мм</strong> (остаточная стенка ≥ ${(m.wallThicknessMm - m.gost125LossMm).toFixed(2)} мм).
-           ${m.gost125Days !== null ? `Консервативный ориентир до 12,5% при скорости ${m.displayRate.toFixed(2)} мм/год: <strong class="mono">≈ ${m.gost125Days} сут</strong>.` : ''}
+           ${m.gost125Days !== null ? `Консервативный ориентир до 12,5% при скорости ${m.displayRate.toFixed(2)} мм/год: <strong class="mono">≈ ${m.gost125Days} сут</strong>` : ''}${m.estInspectionIntervalDays !== null ? ` (интервал инспекции 0.5×T₁₂%: <strong class="mono">≈ ${m.estInspectionIntervalDays} сут</strong>).` : (m.gost125Days !== null ? '.' : '')}
          </div>
          <div class="gost-note">Примечание: регрессия обучена на скорости сквозного пробоя (AR = 365·стенка/ННО), а не равномерного износа — ориентир используется как консервативный горизонт раннего контроля.</div>
-       </div>`
-    : '';
-
-  const mechHtml = m.triggeredMechanisms.length
-    ? `<div class="modal-section">
-         <div class="modal-section-title">
-           <span>Сработавшие физические механизмы RBI (src/physics.py)</span>
-           <span class="mono">CoF: ${escapeHtml(m.cofLevel || '—')}</span>
-         </div>
-         <ul class="mech-list">
-           ${m.triggeredMechanisms.map(tc => `<li><b>[${escapeHtml(tc.priority)}]</b> ${escapeHtml(tc.summary_ru)}</li>`).join('')}
-         </ul>
        </div>`
     : '';
 
@@ -1000,11 +1140,50 @@ export function openWellModal(rowIndex) {
     ? `<div class="rec-box"><span>Пояснение модели скорости (${escapeHtml(m.predictionRegime || 'regression')})</span><p style="margin:0;font-size:12px">${escapeHtml(m.rateExplanation)}</p></div>`
     : '';
 
-  const rbiNote = m.elevatedByRbi
-    ? ' <span class="rbi-tag">Повышен RBI</span>'
+  const rbiNote = m.riskOverrideApplied
+    ? ' <span class="p0-badge">P0</span>'
+    : (m.elevatedByRbi ? ' <span class="rbi-tag">Повышен RBI</span>' : '');
+  const compVal = m.dataCompletenessPct ?? row.dataCompleteness;
+  const compNote = compVal !== null && compVal !== undefined
+    ? ` <span class="rbi-tag" title="Доля заполненных входных параметров скважины">Полнота данных: ${Math.round(compVal)}%</span>`
     : '';
-  const compNote = m.dataCompletenessPct !== null
-    ? ` <span class="rbi-tag" title="Доля заполненных входных параметров скважины">Полнота данных: ${Math.round(m.dataCompletenessPct)}%</span>`
+
+  const probDetailStr = m.hasPhysics && m.adjPofPct !== null && m.adjPofPct !== m.riskPct
+    ? `${m.riskPct}% <span style="font-size:11px;color:var(--text-muted);font-weight:500">(с RBI: ${m.adjPofPct}%)</span>`
+    : (m.riskPct !== null ? `${m.riskPct}%` : '—');
+
+  const cofLabel = COF_LABELS[m.cofLevel] || m.cofLevel || '—';
+  const cofClass = m.cofLevel ? `cof-${m.cofLevel}` : '';
+  const statusRu = PHYSICS_STATUS_LABELS[m.physicsStatus] || m.physicsStatus || 'активен';
+
+  const physHtml = m.hasPhysics
+    ? `<div class="rbi-box ${m.riskOverrideApplied ? 'rbi-override' : ''}">
+        <div class="rbi-head">
+          <span class="rbi-title">Физический слой RBI · ${escapeHtml(statusRu)}</span>
+          <div class="rbi-meta">
+            ${m.cofLevel ? `<span class="rbi-pill ${cofClass}">CoF: ${escapeHtml(cofLabel)}${m.cofScore !== null ? ` (${m.cofScore})` : ''}</span>` : ''}
+            ${m.physicsDeltaLogit !== null ? `<span class="rbi-pill mono">Δlogit: ${m.physicsDeltaLogit >= 0 ? '+' : ''}${m.physicsDeltaLogit.toFixed(2)}</span>` : ''}
+            ${m.feco3ProtectionApplied ? '<span class="rbi-pill cof-low">Защита FeCO₃</span>' : ''}
+          </div>
+        </div>
+        ${m.riskOverrideApplied
+          ? `<div class="rbi-override-note">P0 Safety Override: ${escapeHtml(m.overrideReason || 'критический физический порог — принудительный перевод в высокий риск')}</div>`
+          : ''}
+        ${m.triggeredMechanisms.length
+          ? `<div class="factor-chips">${m.triggeredMechanisms.map(tm => {
+              const cls = tm.effect === 'dampen_pof'
+                ? 'neg'
+                : (tm.priority === 'P0' || tm.effect === 'increase_pof' ? 'pos' : 'warn');
+              const dl = tm.delta_logit !== undefined && tm.delta_logit !== null && Number(tm.delta_logit) !== 0
+                ? ` <b class="mono">${Number(tm.delta_logit) >= 0 ? '+' : ''}${Number(tm.delta_logit).toFixed(2)}</b>`
+                : '';
+              return `<span class="factor-chip ${cls}" title="${escapeHtml(tm.code || '')}">${escapeHtml(tm.priority ? `[${tm.priority}] ` : '')}${escapeHtml(tm.summary_ru || tm.code)}${dl}</span>`;
+            }).join('')}</div>`
+          : '<p class="rbi-sub-note" style="margin-top:0">Специальные физические барьеры (P0/P1/P2) не активированы.</p>'}
+        ${m.cofDrivers.length
+          ? `<p class="rbi-sub-note"><b>Драйверы последствий (CoF):</b> ${escapeHtml(m.cofDrivers.join(', '))}</p>`
+          : ''}
+      </div>`
     : '';
 
   $('modalWellTitle').innerHTML = `Скважина ${escapeHtml(row.well)}${compNote}`;
@@ -1012,13 +1191,15 @@ export function openWellModal(rowIndex) {
     <div class="detail-grid">
       <div class="detail-item"><span>Месторождение</span><strong>${escapeHtml(row.field)}</strong></div>
       <div class="detail-item"><span>Уровень приоритета (Индекс риска)</span><strong><span class="pill ${m.pillClass}">${m.statusLabel}</span>${rbiNote}</strong></div>
-      <div class="detail-item"><span>Вероятность наличия коррозии (ML)</span><strong class="mono ${m.riskClass}">${m.riskPct !== null ? m.riskPct + '%' : '—'}</strong></div>
+      <div class="detail-item"><span>Вероятность наличия коррозии (ML)</span><strong class="mono ${m.riskClass}">${probDetailStr}</strong></div>
       <div class="detail-item"><span>Прогноз скорости коррозии [p10–p90]</span><strong class="mono">${predRateBlock}</strong></div>
-      <div class="detail-item"><span>Ранг в очереди проверки</span><strong class="mono">${m.rank !== null ? '#' + m.rank : '—'} (${escapeHtml(m.priorityLabel)})</strong></div>
+      <div class="detail-item"><span>Приоритет проверки${m.cofLevel ? ' / CoF' : ''}</span><strong class="mono">${m.rank !== null ? '#' + m.rank : '—'}${m.cofLevel ? ' · ' + escapeHtml(cofLabel) : ''}</strong></div>
       <div class="detail-item"><span>Температура (пласт / устье)</span><strong class="mono" style="font-size:12px">${tempStr}</strong></div>
     </div>
 
     <div class="rec-box"><span>Адресные рекомендации инженеру</span><strong>${escapeHtml(m.recommendation)}</strong></div>
+
+    ${physHtml}
 
     <div class="detail-explanation">
       <span>Ключевые факторы вероятности коррозии (SHAP)</span>
@@ -1027,7 +1208,6 @@ export function openWellModal(rowIndex) {
     </div>
 
     ${rateExplHtml}
-    ${mechHtml}
     ${gostHtml}
     ${dqHtml}
 
@@ -1151,30 +1331,42 @@ export function exportFilteredCSV() {
   const rows = getFilteredSortedRows();
   if (!rows.length) return;
   const header = [
-    'Приоритет', 'Скважина', 'Месторождение', 'Вероятность наличия коррозии, %',
-    'Уровень риска', 'Категория приоритета', 'Повышен RBI',
+    'Приоритет', 'Скважина', 'Месторождение', 'Вероятность наличия коррозии (ML), %',
+    'Индекс PoF (с RBI), %', 'Уровень риска', 'Категория приоритета',
+    'CoF', 'P0 Override', 'Δlogit (физика)', 'Физические механизмы',
     'Прогноз скорости, мм/год', 'p10, мм/год', 'p90, мм/год',
     'Ориентир ГОСТ 12.5% (сут)', 'T пластовая, °C', 'T устьевая Рамей, °C',
-    'Похожих аналогов (>=70%)', 'Ключевые факторы (SHAP)', 'Рекомендации инженеру',
+    'Глубина, м', 'Полнота данных, %', 'Похожих аналогов (>=70%)',
+    'Ключевые факторы (SHAP)', 'Рекомендации инженеру',
   ];
   const body = rows.map(row => {
     const m = getRowMetrics(row);
+    const mechs = (m.triggeredMechanisms || []).map(tm => `${tm.priority ? '[' + tm.priority + '] ' : ''}${tm.summary_ru || tm.code}`).join('; ');
+    const factorsCsv = (m.topFactors && m.topFactors.length)
+      ? m.topFactors.map(f => f.display_value ? `${f.feature}: ${f.display_value}` : f.feature).join('; ')
+      : m.explanation;
     return [
       m.rank ?? '',
       row.well,
       row.field,
       m.riskPct ?? '',
+      m.adjPofPct ?? '',
       m.statusLabel,
       m.priorityLabel,
-      m.elevatedByRbi ? 'Да' : 'Нет',
+      COF_LABELS[m.cofLevel] || m.cofLevel || '',
+      m.riskOverrideApplied ? (m.overrideReason || 'Да') : (m.elevatedByRbi ? 'RBI↑' : ''),
+      m.physicsDeltaLogit !== null ? m.physicsDeltaLogit.toFixed(3) : '',
+      mechs,
       m.isRatePredicted ? m.displayRate.toFixed(2) : '',
       m.predP10 !== null ? m.predP10.toFixed(2) : '',
       m.predP90 !== null ? m.predP90.toFixed(2) : '',
       m.gost125Days ?? '',
       m.tempRes !== null ? m.tempRes.toFixed(1) : '',
       m.tempWh !== null ? m.tempWh.toFixed(1) : '',
+      row.depth ?? '',
+      (m.dataCompletenessPct ?? row.dataCompleteness) ?? '',
       m.similarWells ? m.similarWells.similar_count : '',
-      m.explanation,
+      factorsCsv,
       m.recommendation,
     ];
   });
