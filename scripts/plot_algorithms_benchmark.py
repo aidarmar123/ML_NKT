@@ -15,7 +15,20 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score  # noqa: E402
+from sklearn.metrics import (
+    average_precision_score,
+    brier_score_loss,
+    f1_score,
+    mean_absolute_error,
+    median_absolute_error,
+    precision_recall_curve,
+    precision_score,
+    r2_score,
+    recall_score,
+    roc_auc_score,
+    roc_curve,
+)  # noqa: E402
+from scipy.stats import spearmanr  # noqa: E402
 import sys  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -515,6 +528,312 @@ def plot_data_completeness() -> Path:
     return _save_both(fig, "cls_data_completeness.png")
 
 
+def plot_cls_key_metrics_curves(cls_data: dict) -> Path:
+    """Figure 5: Key classification metrics curves (PR, Threshold Profile, ROC, Top-K Lift)."""
+    val_df = pd.read_csv(ROOT / "artifacts" / "val_predictions.csv")
+    test_df = pd.read_csv(ROOT / "artifacts" / "test_predictions.csv")
+
+    yv, pv = val_df["y_true"].astype(int).to_numpy(), val_df["prob_corrosion"].astype(float).to_numpy()
+    yt, pt = test_df["y_true"].astype(int).to_numpy(), test_df["prob_corrosion"].astype(float).to_numpy()
+
+    ops = cls_data["winner"]["operating_points"]
+    mode = cls_data["winner"].get("primary_threshold_mode", "oof_mean_fold_f1")
+    t_work = float(ops.get(mode, {}).get("threshold", float(test_df["threshold"].iloc[0])))
+    t_rec90 = float(ops["recall_90"]["threshold"])
+    t_crit = float(ops["top_15"]["threshold"])
+
+    plt.rcParams.update({"font.size": 9.2, "axes.titlesize": 11, "axes.titleweight": "bold"})
+    fig, axes = plt.subplots(2, 2, figsize=(15.5, 11.2))
+    fig.patch.set_facecolor("white")
+    ax_pr, ax_thr, ax_roc, ax_topk = axes.ravel()
+
+    # --- Panel A: Precision-Recall Curve ---
+    prec_v, rec_v, _ = precision_recall_curve(yv, pv)
+    prec_t, rec_t, _ = precision_recall_curve(yt, pt)
+    ap_v = average_precision_score(yv, pv)
+    ap_t = average_precision_score(yt, pt)
+    prev_t = float(yt.mean())
+
+    ax_pr.plot(rec_v, prec_v, color=BLUE, lw=2.2, alpha=0.85, label=f"Validation (N=159): PR-AUC = {ap_v:.3f}")
+    ax_pr.plot(rec_t, prec_t, color=NAVY, lw=2.5, label=f"Closed Test (N=159): PR-AUC = {ap_t:.3f}")
+    ax_pr.axhline(prev_t, color=SLATE, ls="--", lw=1.2, label=f"Базовый уровень (доля коррозии = {prev_t:.3f})")
+
+    def _pt_metrics(y_true, p_prob, thr):
+        yp = (p_prob >= thr).astype(int)
+        return (
+            recall_score(y_true, yp, zero_division=0),
+            precision_score(y_true, yp, zero_division=0),
+            f1_score(y_true, yp, zero_division=0),
+        )
+
+    r_w, p_w, f1_w = _pt_metrics(yt, pt, t_work)
+    r_90, p_90, f1_90 = _pt_metrics(yt, pt, t_rec90)
+    r_cr, p_cr, _ = _pt_metrics(yt, pt, t_crit)
+
+    ax_pr.scatter([r_w], [p_w], s=130, marker="*", color=CRIMSON, zorder=6, label=f"Рабочий t={t_work:.3f} (F1={f1_w:.3f}, Rec={r_w:.2f})")
+    ax_pr.scatter([r_90], [p_90], s=65, marker="D", color=AMBER, edgecolor=NAVY, zorder=6, label=f"Высокая полнота t={t_rec90:.3f} (F1={f1_90:.3f}, Rec={r_90:.2f})")
+    ax_pr.scatter([r_cr], [p_cr], s=65, marker="o", color="#7C3AED", edgecolor="white", zorder=6, label=f"Критический t={t_crit:.3f} (Prec={p_cr:.2f})")
+
+    ax_pr.set_xlim(0.0, 1.03)
+    ax_pr.set_ylim(0.0, 1.05)
+    ax_pr.set_xlabel("Recall (полнота обнаружения проблемных скважин)")
+    ax_pr.set_ylabel("Precision (точность списка проверок)")
+    ax_pr.set_title("A. Precision–Recall кривая и рабочие точки (v5)")
+    ax_pr.grid(alpha=0.28)
+    ax_pr.legend(loc="lower left", fontsize=8.0, framealpha=0.95)
+
+    # --- Panel B: Threshold Sweep (F1, Recall, Precision, Specificity, F2 on Closed Test) ---
+    thrs = np.linspace(0.05, 0.85, 161)
+    f1s, recs, precs, specs, f2s = [], [], [], [], []
+    for t in thrs:
+        yp = (pt >= t).astype(int)
+        tp = int(((yt == 1) & (yp == 1)).sum())
+        fp = int(((yt == 0) & (yp == 1)).sum())
+        fn = int(((yt == 1) & (yp == 0)).sum())
+        tn = int(((yt == 0) & (yp == 0)).sum())
+        r = tp / (tp + fn) if (tp + fn) else 0.0
+        p = tp / (tp + fp) if (tp + fp) else 0.0
+        sp = tn / (tn + fp) if (tn + fp) else 0.0
+        f1 = 2 * p * r / (p + r) if (p + r) else 0.0
+        f2 = 5 * p * r / (4 * p + r) if (4 * p + r) else 0.0
+        f1s.append(f1)
+        recs.append(r)
+        precs.append(p)
+        specs.append(sp)
+        f2s.append(f2)
+
+    ax_thr.plot(thrs, f1s, color=NAVY, lw=2.6, label="F1-score (основная)")
+    ax_thr.plot(thrs, recs, color=CRIMSON, lw=2.1, label="Recall (полнота)")
+    ax_thr.plot(thrs, precs, color=BLUE, lw=2.1, label="Precision (точность)")
+    ax_thr.plot(thrs, specs, color=TEAL, lw=2.0, label="Specificity (специфичность)")
+    ax_thr.plot(thrs, f2s, color=AMBER, lw=1.9, ls="--", label="F2-score (акцент на Recall)")
+    ax_thr.axvline(t_work, color=CRIMSON, ls=":", lw=1.8)
+
+    # Compute exact values at t_work
+    yp_w = (pt >= t_work).astype(int)
+    tn_w = int(((yt == 0) & (yp_w == 0)).sum())
+    fp_w = int(((yt == 0) & (yp_w == 1)).sum())
+    fn_w = int(((yt == 1) & (yp_w == 0)).sum())
+    spec_w = tn_w / (tn_w + fp_w)
+    npv_w = tn_w / (tn_w + fn_w)
+    f2_w = 5 * p_w * r_w / (4 * p_w + r_w)
+    ax_thr.annotate(
+        f"OOF-порог t = {t_work:.3f}\nF1={f1_w:.3f} | Rec={r_w:.3f}\nPrec={p_w:.3f} | Spec={spec_w:.3f}\nNPV={npv_w:.3f} | F2={f2_w:.3f}",
+        xy=(t_work, f1_w),
+        xytext=(0.45, 0.28),
+        fontsize=8.1,
+        bbox=dict(boxstyle="round,pad=0.45", facecolor="#F8FAFC", edgecolor=NAVY, lw=1.0),
+        arrowprops=dict(arrowstyle="->", color=NAVY, lw=1.2),
+    )
+
+    ax_thr.set_xlim(0.05, 0.85)
+    ax_thr.set_ylim(0.0, 1.05)
+    ax_thr.set_xlabel("Порог вероятности коррозии (t)")
+    ax_thr.set_ylabel("Значение метрики (Closed Test)")
+    ax_thr.set_title("B. Зависимость ключевых метрик от порога классификации")
+    ax_thr.grid(alpha=0.28)
+    ax_thr.legend(loc="lower left", fontsize=8.0, framealpha=0.95)
+
+    # --- Panel C: ROC Curve + Calibration (Brier) summary ---
+    fpr_v, tpr_v, _ = roc_curve(yv, pv)
+    fpr_t, tpr_t, _ = roc_curve(yt, pt)
+    auc_v = roc_auc_score(yv, pv)
+    auc_t = roc_auc_score(yt, pt)
+    brier_v = brier_score_loss(yv, pv)
+    brier_t = brier_score_loss(yt, pt)
+
+    ax_roc.plot(fpr_v, tpr_v, color=BLUE, lw=2.2, alpha=0.85, label=f"Validation: ROC-AUC = {auc_v:.3f} (Brier = {brier_v:.3f})")
+    ax_roc.plot(fpr_t, tpr_t, color=NAVY, lw=2.5, label=f"Closed Test: ROC-AUC = {auc_t:.3f} (Brier = {brier_t:.3f})")
+    ax_roc.plot([0, 1], [0, 1], color=SLATE, ls="--", lw=1.2, label="Случайный классификатор (0.500)")
+    ax_roc.scatter([1.0 - spec_w], [r_w], s=120, marker="*", color=CRIMSON, zorder=6, label=f"Рабочий порог (FPR={1-spec_w:.2f}, TPR={r_w:.2f})")
+
+    ax_roc.set_xlim(-0.02, 1.02)
+    ax_roc.set_ylim(0.0, 1.04)
+    ax_roc.set_xlabel("False Positive Rate (1 − Specificity)")
+    ax_roc.set_ylabel("True Positive Rate (Recall)")
+    ax_roc.set_title("C. ROC-кривая и качество калибровки вероятностей")
+    ax_roc.grid(alpha=0.28)
+    ax_roc.legend(loc="lower right", fontsize=8.1, framealpha=0.95)
+
+    # --- Panel D: Operational Top-K Ranking Value (Precision@K, Recall@K, Lift@K on Test) ---
+    ks = [10, 15, 20, 25, 30, 35, 40, 50]
+    order = np.argsort(-pt)
+    yt_sorted = yt[order]
+    n_tot = len(yt_sorted)
+    n_pos = int(yt_sorted.sum())
+
+    pk_vals, rk_vals, lift_vals = [], [], []
+    for k in ks:
+        m = max(1, int(round(n_tot * k / 100.0)))
+        hits = int(yt_sorted[:m].sum())
+        p_at_k = hits / m
+        r_at_k = hits / n_pos
+        pk_vals.append(p_at_k)
+        rk_vals.append(r_at_k)
+        lift_vals.append(p_at_k / prev_t)
+
+    x_k = np.arange(len(ks))
+    w_k = 0.36
+    b1 = ax_topk.bar(x_k - w_k / 2, pk_vals, width=w_k, color=BLUE, alpha=0.9, label="Precision@K (доля реальной коррозии)")
+    b2 = ax_topk.bar(x_k + w_k / 2, rk_vals, width=w_k, color=TEAL, alpha=0.9, label="Recall@K (охват всех проблемных)")
+
+    for rect, val in zip(b1, pk_vals):
+        ax_topk.text(rect.get_x() + rect.get_width() / 2, val + 0.015, f"{val*100:.0f}%", ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=NAVY)
+    for rect, val in zip(b2, rk_vals):
+        ax_topk.text(rect.get_x() + rect.get_width() / 2, val + 0.015, f"{val*100:.0f}%", ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=TEAL)
+
+    ax_lift = ax_topk.twinx()
+    ax_lift.plot(x_k, lift_vals, color=CRIMSON, marker="o", lw=2.2, ms=6, label="Lift@K (выигрыш к случайному отбору)", zorder=6)
+    for xi, lv in zip(x_k, lift_vals):
+        ax_lift.text(
+            xi, lv - 0.16, f"{lv:.2f}×",
+            ha="center", va="top", fontsize=7.6, fontweight="bold", color=CRIMSON,
+            bbox=dict(boxstyle="round,pad=0.14", facecolor="white", edgecolor="none", alpha=0.86),
+            zorder=7,
+        )
+    ax_lift.set_ylabel("Lift@K (раз)", color=CRIMSON)
+    ax_lift.tick_params(axis="y", labelcolor=CRIMSON)
+    ax_lift.set_ylim(0.0, max(lift_vals) + 1.25)
+
+    ax_topk.set_xticks(x_k)
+    ax_topk.set_xticklabels([f"Топ-{k}%" for k in ks], fontsize=8.5)
+    ax_topk.set_ylim(0.0, 1.28)
+    ax_topk.set_ylabel("Precision@K / Recall@K")
+    ax_topk.set_title("D. Прикладная точность ранжирования Top-K (Closed Test)")
+    ax_topk.grid(axis="y", alpha=0.28)
+    h1, l1 = ax_topk.get_legend_handles_labels()
+    h2, l2 = ax_lift.get_legend_handles_labels()
+    ax_topk.legend(h1 + h2, l1 + l2, loc="upper right", ncol=1, fontsize=7.7, framealpha=0.96)
+
+    fig.suptitle(
+        "Ключевые метрики точности модели классификации коррозии НКТ (v5 · SoftVoting + Platt)",
+        fontsize=13,
+        fontweight="bold",
+        y=0.99,
+        color=NAVY,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    return _save_both(fig, "cls_key_metrics_curves.png")
+
+
+def plot_reg_key_metrics_diagnostics(reg_data: dict) -> Path:
+    """Figure 6: Regression accuracy diagnostics (Fact vs Pred with [P10, P90] + Error Profile)."""
+    val_df = pd.read_csv(ROOT / "artifacts" / "regression" / "val_predictions.csv")
+    test_df = pd.read_csv(ROOT / "artifacts" / "regression" / "test_predictions.csv")
+
+    def _stats(df: pd.DataFrame) -> dict:
+        y = df["y_true"].astype(float).to_numpy()
+        p = df["pred_rate_mm_yr"].astype(float).to_numpy()
+        p10 = df["pred_p10_mm_yr"].astype(float).to_numpy()
+        p90 = df["pred_p90_mm_yr"].astype(float).to_numpy()
+        abs_e = np.abs(y - p)
+        return {
+            "n": len(y),
+            "r2": float(r2_score(y, p)),
+            "r2_log": float(r2_score(np.log(y), np.log(p))),
+            "mae": float(mean_absolute_error(y, p)),
+            "medae": float(median_absolute_error(y, p)),
+            "rmse": float(np.sqrt(np.mean((y - p) ** 2))),
+            "p90_err": float(np.percentile(abs_e, 90)),
+            "bias": float(np.mean(p - y)),
+            "spearman": float(spearmanr(y, p).statistic),
+            "cov80": float(np.mean((y >= p10) & (y <= p90))),
+        }
+
+    sv = _stats(val_df)
+    st = _stats(test_df)
+
+    plt.rcParams.update({"font.size": 9.2, "axes.titlesize": 11, "axes.titleweight": "bold"})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.0, 6.4), gridspec_kw={"width_ratios": [1.15, 1.0]})
+    fig.patch.set_facecolor("white")
+
+    # --- Panel A: Actual vs Predicted (log-log) with [P10, P90] intervals ---
+    grid_x = np.geomspace(0.35, 35.0, 100)
+    ax1.fill_between(grid_x, grid_x / 2.0, grid_x * 2.0, color="#DBEAFE", alpha=0.35, label="Коридор ×2 / ÷2")
+    ax1.plot(grid_x, grid_x, color=NAVY, ls="--", lw=1.6, label="Идеальный прогноз (y = ŷ)")
+
+    for df, col, marker, lbl in (
+        (val_df, BLUE, "o", f"Validation (N={sv['n']}, R²_log={sv['r2_log']:+.2f}, Cov80={sv['cov80']*100:.0f}%)"),
+        (test_df, CRIMSON, "s", f"Closed Test (N={st['n']}, R²_log={st['r2_log']:+.2f}, Cov80={st['cov80']*100:.0f}%)"),
+    ):
+        y = df["y_true"].astype(float).to_numpy()
+        p = df["pred_rate_mm_yr"].astype(float).to_numpy()
+        yerr_lo = np.maximum(0.0, p - df["pred_p10_mm_yr"].astype(float).to_numpy())
+        yerr_hi = np.maximum(0.0, df["pred_p90_mm_yr"].astype(float).to_numpy() - p)
+        ax1.errorbar(
+            y, p, yerr=[yerr_lo, yerr_hi],
+            fmt=marker, color=col, ecolor=col, elinewidth=1.1, capsize=2.5, alpha=0.82, ms=6.2,
+            label=lbl,
+        )
+
+    ax1.set_xscale("log")
+    ax1.set_yscale("log")
+    ax1.set_xlim(0.35, 35.0)
+    ax1.set_ylim(0.35, 35.0)
+    ax1.set_xlabel("Фактическая скорость коррозии AR, мм/год (лог-шкала)")
+    ax1.set_ylabel("Прогноз модели с интервалом [P10, P90], мм/год")
+    ax1.set_title("A. Факт vs Прогноз скорости коррозии и интервалы [P10, P90]")
+    ax1.grid(True, which="both", alpha=0.25)
+    ax1.legend(loc="upper left", fontsize=8.0, framealpha=0.95)
+
+    summary_txt = (
+        f"Ключевые метрики (Test / Val):\n"
+        f"MAE:      {st['mae']:.2f} / {sv['mae']:.2f} мм/год\n"
+        f"MedAE:    {st['medae']:.2f} / {sv['medae']:.2f} мм/год\n"
+        f"RMSE:     {st['rmse']:.2f} / {sv['rmse']:.2f} мм/год\n"
+        f"R²_log:  {st['r2_log']:+.3f} / {sv['r2_log']:+.3f}\n"
+        f"Spearman:{st['spearman']:+.3f} / {sv['spearman']:+.3f}\n"
+        f"Bias:    {st['bias']:+.2f} / {sv['bias']:+.2f} мм/год"
+    )
+    ax1.text(
+        0.97, 0.04, summary_txt,
+        transform=ax1.transAxes, ha="right", va="bottom",
+        fontsize=7.9, family="monospace",
+        bbox=dict(boxstyle="round,pad=0.45", facecolor="#F8FAFC", edgecolor=SLATE, alpha=0.95),
+    )
+
+    # --- Panel B: Per-well sorted Absolute Errors on Closed Test (N=21) ---
+    t_sorted = test_df.sort_values("abs_error", ascending=True).reset_index(drop=True)
+    x_e = np.arange(len(t_sorted))
+    errs = t_sorted["abs_error"].astype(float).to_numpy()
+    signed = t_sorted["signed_error"].astype(float).to_numpy()
+    bar_cols = [CRIMSON if s < 0 else BLUE for s in signed]  # signed = pred - actual; <0 means underprediction
+
+    ax2.bar(x_e, errs, color=bar_cols, alpha=0.85, width=0.72)
+    ax2.axhline(st["medae"], color=TEAL, ls="-", lw=2.0, label=f"MedAE = {st['medae']:.2f} мм/год (типичная ошибка)")
+    ax2.axhline(st["mae"], color=AMBER, ls="--", lw=2.0, label=f"MAE = {st['mae']:.2f} мм/год (средняя ошибка)")
+    ax2.axhline(st["rmse"], color=NAVY, ls="-.", lw=1.9, label=f"RMSE = {st['rmse']:.2f} мм/год (влияние хвоста)")
+    ax2.axhline(st["p90_err"], color=CRIMSON, ls=":", lw=1.9, label=f"P90 ошибки = {st['p90_err']:.2f} мм/год")
+
+    # Annotate top-2 tail errors cleanly without colliding
+    for idx, x_off in ((len(errs) - 2, -0.55), (len(errs) - 1, -0.05)):
+        row = t_sorted.iloc[idx]
+        ax2.text(
+            idx + x_off, errs[idx] + 0.4,
+            f"факт {row['y_true']:.1f}\nпрогн {row['pred_rate_mm_yr']:.1f}",
+            ha="center", va="bottom", fontsize=7.3, fontweight="bold", color=CRIMSON,
+        )
+
+    ax2.set_xticks(x_e)
+    ax2.set_xticklabels([str(w).replace("C04_", "") for w in t_sorted["Cкважина"]], rotation=55, ha="right", fontsize=7.4)
+    ax2.set_ylim(0, max(errs) * 1.2)
+    ax2.set_xlabel("Скважины закрытого теста (N=21), отсортированы по |ошибке|")
+    ax2.set_ylabel("Абсолютная ошибка |y − ŷ|, мм/год")
+    ax2.set_title("B. Профиль ошибок на Closed Test (красный = занижение, синий = завышение)")
+    ax2.grid(axis="y", alpha=0.28)
+    ax2.legend(loc="upper left", fontsize=8.0, framealpha=0.95)
+
+    fig.suptitle(
+        "Диагностика точности регрессии скорости коррозии НКТ (Track B · RegimeGatedHybrid)",
+        fontsize=13,
+        fontweight="bold",
+        y=0.99,
+        color=NAVY,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
+    return _save_both(fig, "reg_key_metrics_diagnostics.png")
+
+
 def main() -> None:
     cls_data = json.loads((ROOT / "artifacts" / "metrics.json").read_text(encoding="utf-8"))
     reg_data = json.loads((ROOT / "artifacts" / "regression" / "metrics.json").read_text(encoding="utf-8"))
@@ -523,8 +842,10 @@ def main() -> None:
     p2 = plot_folds_cm_and_modes(cls_data)
     p3 = plot_regression_algorithms(reg_data)
     p4 = plot_data_completeness()
+    p5 = plot_cls_key_metrics_curves(cls_data)
+    p6 = plot_reg_key_metrics_diagnostics(reg_data)
     print("Generated charts:")
-    for p in (p1, p2, p3, p4):
+    for p in (p1, p2, p3, p4, p5, p6):
         print(f"  - {p}")
 
 

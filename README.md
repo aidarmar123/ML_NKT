@@ -55,6 +55,7 @@ flowchart LR
 - Связка ML `v5` + физический RBI-слой ([src/physics.py](src/physics.py)) по 4 уровням приоритета на `test.csv`: **Критический** (`77.8%` факт. коррозии) → **Высокий** (`51.9%`) → **Средний** (`30.0%`) → **Низкий** (`6.3%`, `NPV = 93.7%`, охват верхних 3 уровней `86.4%`).
 
 ![Сравнение алгоритмов классификации](docs/plots/cls_algorithms_comparison.png)
+![Ключевые кривые классификации (PR, Порог, ROC, Top-K)](docs/plots/cls_key_metrics_curves.png)
 ![Пофолдовая устойчивость и матрица ошибок](docs/plots/cls_folds_and_cm.png)
 ![Зависимость качества от полноты данных](docs/plots/cls_data_completeness.png)
 
@@ -68,6 +69,7 @@ flowchart LR
 | **`test.csv` (N=21)** | `+0.083` | `+0.064` | `3.80` | `2.08` | `5.74` | `+0.423` | `66.7%` |
 
 ![Сравнение алгоритмов регрессии](docs/plots/reg_algorithms_comparison.png)
+![Диагностика точности регрессии скорости коррозии](docs/plots/reg_key_metrics_diagnostics.png)
 
 ---
 
