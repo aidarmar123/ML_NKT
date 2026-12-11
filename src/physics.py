@@ -84,7 +84,9 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
 # Steel strength grade classification for H2S SSC (GOST 633-80 / 31446 / API 5CT / ISO 15156-2).
 _SSC_HIGH_RISK_GRADES: frozenset[str] = frozenset({"Р-110", "P-110", "P110", "Р110", "М", "M", "Л"})
 _SSC_MODERATE_RISK_GRADES: frozenset[str] = frozenset({"Е", "E", "К", "K", "Д", "D", "N-80", "N80", "J-55", "J55"})
-_SOUR_RESISTANT_GRADES: frozenset[str] = frozenset({"L-80", "L80", "Кс", "Ес", "Лс", "Дс", "C-90", "C90", "T-95", "T95"})
+_SOUR_RESISTANT_GRADES: frozenset[str] = frozenset(
+    {"L-80", "L80", "Кс", "Ес", "Лс", "Дс", "LC", "Lc", "C-90", "C90", "T-95", "T95"}
+)
 _SSC_CLASS_RANK: dict[str, int] = {
     "sour_resistant": 0,
     "unknown": 1,
@@ -266,7 +268,7 @@ def _classify_steel_grade(grade: str | None) -> str:
     if not grade:
         return "unknown"
     g = grade.strip()
-    if g in _SOUR_RESISTANT_GRADES or g.upper() in {"L-80", "L80", "C-90", "C90", "T-95", "T95"}:
+    if g in _SOUR_RESISTANT_GRADES or g.upper() in {"L-80", "L80", "C-90", "C90", "T-95", "T95", "LC"}:
         return "sour_resistant"
     if g in _SSC_HIGH_RISK_GRADES or g.upper() in {"P-110", "P110", "Р-110", "Р110"}:
         return "ssc_high_risk"
@@ -1196,6 +1198,7 @@ def evaluate_well_physics(
     gost_12pct_loss_mm: float | None = None
     gost_125pct_loss_mm: float | None = None
     est_12pct_days: float | None = None
+    est_inspection_interval_days: float | None = None
     next_workover_replace_180d = False
     if wall_mm is not None and wall_mm > 0.0:
         gost_12pct_loss_mm = GOST_FIELD_THINNING_FRAC * wall_mm
@@ -1203,6 +1206,7 @@ def evaluate_well_physics(
         if pred_rate_mm_yr is not None and math.isfinite(pred_rate_mm_yr) and pred_rate_mm_yr > 0.0:
             est_breakthrough_yr = wall_mm / max(float(pred_rate_mm_yr), 0.05)
             est_12pct_days = (gost_12pct_loss_mm / max(float(pred_rate_mm_yr), 0.05)) * 365.0
+            est_inspection_interval_days = 0.5 * est_12pct_days
             next_workover_replace_180d = est_12pct_days <= NEXT_WORKOVER_HORIZON_DAYS
             if p_ml >= yellow_threshold and est_breakthrough_yr < 0.75:
                 delta_raw += 0.35
@@ -1309,6 +1313,7 @@ def evaluate_well_physics(
         "gost_12pct_loss_mm": _round_opt(gost_12pct_loss_mm, 3),
         "gost_125pct_loss_mm": _round_opt(gost_125pct_loss_mm, 3),
         "est_12pct_days": _round_opt(est_12pct_days, 0),
+        "est_inspection_interval_days": _round_opt(est_inspection_interval_days, 0),
         "next_workover_replace_180d": "yes" if next_workover_replace_180d else "no",
         "effective_depth_m": _round_opt(effective_depth_m, 1),
         "rel_pump_depth": _round_opt(rel_pump_depth, 4),
