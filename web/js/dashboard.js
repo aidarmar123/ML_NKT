@@ -13,10 +13,17 @@ import {
 
 const $ = id => document.getElementById(id);
 
+const RISK_THRESHOLDS = {
+  medium: 0.26,
+  high: 0.3824,
+  critical: 0.5205,
+};
+
 const RECOMMENDATIONS = {
-  red: 'Срочный осмотр НКТ / усиленное ингибирование',
-  yellow: 'Дополнительная диагностика и контроль',
-  green: 'Штатный режим эксплуатации',
+  critical: 'Первоочередная проверка / срочный вывод в ремонт (риск ≥ 52,05%)',
+  red: 'Внеочередная проверка (ЭМДС / дефектоскопия) и план ППР',
+  yellow: 'Усиленное наблюдение и ингибиторная защита',
+  green: 'Штатный контроль',
   unknown: 'Недостаточно данных для оценки',
 };
 
@@ -95,16 +102,30 @@ export function showValidationBanner(type, message) {
   el.hidden = false;
 }
 
-function normalizeZone(rawZone, predLabel, prob, threshold) {
+function classifyByProb(prob, riskOverrideApplied = false) {
+  if (riskOverrideApplied) return 'critical';
+  if (prob === null || prob === undefined) return 'unknown';
+  if (prob >= RISK_THRESHOLDS.critical) return 'critical';
+  if (prob >= RISK_THRESHOLDS.high) return 'red';
+  if (prob >= RISK_THRESHOLDS.medium) return 'yellow';
+  return 'green';
+}
+
+function normalizeZone(rawZone, predLabel, prob, threshold, riskOverrideApplied = false) {
+  if (riskOverrideApplied) return 'critical';
+  if (prob !== null && prob !== undefined) {
+    return classifyByProb(prob, riskOverrideApplied);
+  }
   if (rawZone !== undefined && rawZone !== null && String(rawZone).trim() !== '') {
     const z = String(rawZone).toLowerCase().trim();
+    if (z.includes('crit') || z.includes('крит') || z.includes('purple')) return 'critical';
     if (z.includes('red') || z.includes('красн')) return 'red';
     if (z.includes('yellow') || z.includes('жёлт') || z.includes('желт')) return 'yellow';
     if (z.includes('green') || z.includes('зел')) return 'green';
   }
   const thr = threshold !== null ? threshold : 0.5;
-  if (predLabel === 1 || (prob !== null && prob >= thr)) return 'red';
-  if (predLabel === 0 || prob !== null) return 'green';
+  if (predLabel === 1) return 'red';
+  if (predLabel === 0) return 'green';
   return 'unknown';
 }
 
@@ -127,16 +148,6 @@ function normalizePrediction(record) {
   const threshold = toNumber(record.threshold);
   const redThreshold = toNumber(record.red_threshold);
   const rank = toNumber(record.risk_rank);
-  const mlZone = normalizeZone(record.ml_risk_zone || record.risk_zone, predLabel, mlProb, threshold);
-  const zone = hasPhysics && record.failure_risk_zone
-    ? normalizeZone(record.failure_risk_zone, predLabel, prob, threshold)
-    : mlZone;
-  const explanation = String(record.top_features_explanation ?? '').trim();
-  const topFactors = Array.isArray(record.top_factors) ? record.top_factors : [];
-  const recommendation = String(
-    record.engineering_recommendation || record.recommendation || RECOMMENDATIONS[zone] || ''
-  ).trim();
-
   // Physical RBI fields (src/physics.py)
   const physicsDeltaLogit = toNumber(record.physics_delta_logit);
   const cofLevel = record.cof_level ? String(record.cof_level).trim().toLowerCase() : '';
@@ -145,6 +156,14 @@ function normalizePrediction(record) {
     ? record.cof_drivers
     : (record.cof_drivers ? String(record.cof_drivers).split(';').map(s => s.trim()).filter(Boolean) : []);
   const riskOverrideApplied = Boolean(record.risk_override_applied);
+
+  const mlZone = normalizeZone(record.ml_risk_zone || record.risk_zone, predLabel, mlProb, threshold, false);
+  const zone = normalizeZone(record.failure_risk_zone || record.risk_zone, predLabel, prob, threshold, riskOverrideApplied);
+  const explanation = String(record.top_features_explanation ?? '').trim();
+  const topFactors = Array.isArray(record.top_factors) ? record.top_factors : [];
+  const recommendation = String(
+    record.engineering_recommendation || RECOMMENDATIONS[zone] || record.recommendation || ''
+  ).trim();
   const overrideReason = record.override_reason ? String(record.override_reason).trim() : '';
   const feco3ProtectionApplied = Boolean(record.feco3_protection_applied);
   const physicsStatus = record.physics_status ? String(record.physics_status).trim().toLowerCase() : '';
@@ -205,6 +224,7 @@ function getRowMetrics(row) {
   const zone = p ? p.zone : 'unknown';
 
   const zoneMap = {
+    critical: { label: 'Критический', pill: 'pill-purple', riskClass: 'risk-purple', fill: 'fill-purple', order: 0 },
     red: { label: 'Высокий риск', pill: 'pill-red', riskClass: 'risk-red', fill: 'fill-red', order: 1 },
     yellow: { label: 'Средний риск', pill: 'pill-yellow', riskClass: 'risk-yellow', fill: 'fill-yellow', order: 2 },
     green: { label: 'Низкий риск', pill: 'pill-green', riskClass: 'risk-green', fill: 'fill-green', order: 3 },
@@ -585,6 +605,7 @@ function renderStatus() {
 
 function renderKPIsAndDonut() {
   const total = state.rows.length;
+  let critical = 0;
   let red = 0;
   let yellow = 0;
   let green = 0;
@@ -593,7 +614,8 @@ function renderKPIsAndDonut() {
 
   state.rows.forEach(row => {
     const m = getRowMetrics(row);
-    if (m.zone === 'red') red += 1;
+    if (m.zone === 'critical') critical += 1;
+    else if (m.zone === 'red') red += 1;
     else if (m.zone === 'yellow') yellow += 1;
     else if (m.zone === 'green') green += 1;
     else unknown += 1;
@@ -604,6 +626,8 @@ function renderKPIsAndDonut() {
 
   $('kpiTotal').textContent = total || '—';
   $('kpiSourceBadge').textContent = total ? 'Оценено моделью ML' : 'Ожидание файла';
+  if ($('kpiCritical')) $('kpiCritical').textContent = total ? critical : '—';
+  if ($('kpiCriticalShare')) $('kpiCriticalShare').textContent = total ? `${Math.round((critical / total) * 100)}% от фонда` : 'Нет данных';
   $('kpiHigh').textContent = total ? red : '—';
   $('kpiHighShare').textContent = total ? `${Math.round((red / total) * 100)}% от фонда` : 'Нет данных';
   $('kpiMedium').textContent = total ? yellow : '—';
@@ -612,17 +636,20 @@ function renderKPIsAndDonut() {
   $('kpiRateSub').textContent = state.hasRegression ? 'ср. прогноз, мм/год' : 'Модель регрессии не активна';
 
   $('donutTotal').textContent = total || '—';
+  if ($('legCritVal')) $('legCritVal').textContent = total ? critical : '—';
   $('legRedVal').textContent = total ? red : '—';
   $('legYellowVal').textContent = total ? yellow : '—';
   $('legGreenVal').textContent = total ? green : '—';
   $('legUnknownVal').textContent = total ? unknown : '—';
 
   if (total > 0) {
-    const deg1 = (red / total) * 360;
+    const deg0 = (critical / total) * 360;
+    const deg1 = deg0 + (red / total) * 360;
     const deg2 = deg1 + (yellow / total) * 360;
     const deg3 = deg2 + (green / total) * 360;
     $('donutChart').style.background = `conic-gradient(
-      var(--red) 0deg ${deg1}deg,
+      var(--purple) 0deg ${deg0}deg,
+      var(--red) ${deg0}deg ${deg1}deg,
       var(--yellow) ${deg1}deg ${deg2}deg,
       var(--green) ${deg2}deg ${deg3}deg,
       var(--muted-dot) ${deg3}deg 360deg
@@ -649,11 +676,12 @@ function renderFieldBars(containerId, limit) {
   state.rows.forEach(row => {
     const f = (row.field || '').trim();
     if (!f || f === '—') return;
-    if (!map.has(f)) map.set(f, { field: f, total: 0, red: 0, yellow: 0, green: 0 });
+    if (!map.has(f)) map.set(f, { field: f, total: 0, critical: 0, red: 0, yellow: 0, green: 0 });
     const item = map.get(f);
     item.total += 1;
     const z = getRowMetrics(row).zone;
-    if (z === 'red') item.red += 1;
+    if (z === 'critical') item.critical += 1;
+    else if (z === 'red') item.red += 1;
     else if (z === 'yellow') item.yellow += 1;
     else if (z === 'green') item.green += 1;
   });
@@ -669,24 +697,27 @@ function renderFieldBars(containerId, limit) {
   if (grid) grid.classList.remove('single-col');
 
   const sorted = [...map.values()]
-    .sort((a, b) => ((b.red + b.yellow * 0.5) / b.total) - ((a.red + a.yellow * 0.5) / a.total) || b.red - a.red)
+    .sort((a, b) => ((b.critical * 1.5 + b.red + b.yellow * 0.5) / b.total) - ((a.critical * 1.5 + a.red + a.yellow * 0.5) / a.total) || (b.critical + b.red) - (a.critical + a.red))
     .slice(0, limit);
 
   container.innerHTML = sorted.map(item => {
+    const critPct = (item.critical / item.total) * 100;
     const redPct = (item.red / item.total) * 100;
     const yellowPct = (item.yellow / item.total) * 100;
     const greenPct = (item.green / item.total) * 100;
-    const probPct = Math.round(((item.red + item.yellow) / item.total) * 100);
-    const titleTip = `${item.field}: высокий риск ${item.red}, средний ${item.yellow}, низкий ${item.green} (всего ${item.total})`;
+    const hiCount = item.critical + item.red;
+    const probPct = Math.round(((hiCount + item.yellow) / item.total) * 100);
+    const titleTip = `${item.field}: критический ${item.critical}, высокий ${item.red}, средний ${item.yellow}, низкий ${item.green} (всего ${item.total})`;
     return `
       <div class="bar-row bar-row-detailed" title="${escapeHtml(titleTip)}">
         <span class="bar-label">${escapeHtml(item.field)}</span>
         <div class="bar-track bar-track-stacked">
+          ${critPct > 0 ? `<div class="bar-seg seg-purple" style="width:${critPct.toFixed(1)}%"></div>` : ''}
           ${redPct > 0 ? `<div class="bar-seg seg-red" style="width:${redPct.toFixed(1)}%"></div>` : ''}
           ${yellowPct > 0 ? `<div class="bar-seg seg-yellow" style="width:${yellowPct.toFixed(1)}%"></div>` : ''}
           ${greenPct > 0 ? `<div class="bar-seg seg-green" style="width:${greenPct.toFixed(1)}%"></div>` : ''}
         </div>
-        <span class="bar-val mono"><b class="risk-red">${item.red}</b>/<span class="risk-yellow">${item.yellow}</span>/${item.total} (${probPct}%)</span>
+        <span class="bar-val mono"><b class="risk-purple">${item.critical}</b>/<b class="risk-red">${item.red}</b>/${item.total} (${probPct}%)</span>
       </div>
     `;
   }).join('');

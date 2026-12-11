@@ -31,6 +31,8 @@
   --sb-muted: #879eb5;
 
   /* Semantic Risk Colors */
+  --purple: #a855f7;
+  --purple-bg: rgba(168, 85, 247, 0.16);
   --red: #f04438;
   --red-bg: rgba(240, 68, 56, 0.14);
   --yellow: #f79009;
@@ -72,6 +74,8 @@
   --sb-text: #002033;
   --sb-muted: #5c7085;
 
+  --purple: #7c3aed;
+  --purple-bg: rgba(124, 58, 237, 0.11);
   --red: #d92d20;
   --red-bg: rgba(217, 45, 32, 0.09);
   --yellow: #dc6803;
@@ -956,7 +960,7 @@ body {
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 16px;
   margin-bottom: 20px;
 }
@@ -2244,3 +2248,16 @@ body {
     display: inline-flex;
   }
 }
+
+/* ==========================================================================
+   4-Tier Traffic Light: Critical (Purple >= 52.05%)
+   ========================================================================== */
+.dot-purple { background: var(--purple); box-shadow: 0 0 8px rgba(168, 85, 247, 0.55); }
+.risk-purple { color: var(--purple); }
+.pill-purple { background: var(--purple-bg); color: var(--purple); }
+.bar-fill.fill-purple,
+.risk-mini-fill.fill-purple,
+.bar-seg.seg-purple { background: var(--purple); }
+
+.kpi-card.kpi-critical { border-top-color: var(--purple); }
+.kpi-card.kpi-critical .kpi-value { color: var(--purple); }

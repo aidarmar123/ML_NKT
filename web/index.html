@@ -188,13 +188,18 @@
             <strong class="kpi-value mono" id="kpiTotal">—</strong>
             <span class="kpi-sub" id="kpiSourceBadge">Ожидание файла</span>
           </article>
+          <article class="kpi-card kpi-critical">
+            <span class="kpi-label">Критический (≥52%)</span>
+            <strong class="kpi-value mono" id="kpiCritical">—</strong>
+            <span class="kpi-sub" id="kpiCriticalShare">Нет данных</span>
+          </article>
           <article class="kpi-card kpi-danger">
-            <span class="kpi-label">Высокий риск</span>
+            <span class="kpi-label">Высокий (38–52%)</span>
             <strong class="kpi-value mono" id="kpiHigh">—</strong>
             <span class="kpi-sub" id="kpiHighShare">Нет данных</span>
           </article>
           <article class="kpi-card kpi-warn">
-            <span class="kpi-label">Средний риск</span>
+            <span class="kpi-label">Средний (26–38%)</span>
             <strong class="kpi-value mono" id="kpiMedium">—</strong>
             <span class="kpi-sub" id="kpiMediumSub">Нет данных</span>
           </article>
@@ -222,18 +227,23 @@
               </div>
               <div class="donut-legend">
                 <div class="legend-item">
+                  <span class="dot dot-purple"></span>
+                  <span class="legend-name">Критический (≥52,05%)</span>
+                  <strong class="mono" id="legCritVal">—</strong>
+                </div>
+                <div class="legend-item">
                   <span class="dot dot-red"></span>
-                  <span class="legend-name">Высокий риск</span>
+                  <span class="legend-name">Высокий (38,24–52,05%)</span>
                   <strong class="mono" id="legRedVal">—</strong>
                 </div>
                 <div class="legend-item">
                   <span class="dot dot-warn"></span>
-                  <span class="legend-name">Средний риск</span>
+                  <span class="legend-name">Средний (26–38,24%)</span>
                   <strong class="mono" id="legYellowVal">—</strong>
                 </div>
                 <div class="legend-item">
                   <span class="dot dot-green"></span>
-                  <span class="legend-name">Низкий риск</span>
+                  <span class="legend-name">Низкий (< 26%)</span>
                   <strong class="mono" id="legGreenVal">—</strong>
                 </div>
                 <div class="legend-item">
@@ -269,9 +279,10 @@
               <input type="text" class="input" id="searchInput" placeholder="Поиск: скважина или месторождение..." />
               <select class="select" id="zoneFilter">
                 <option value="all">Все уровни риска</option>
-                <option value="red">Высокий риск</option>
-                <option value="yellow">Средний риск</option>
-                <option value="green">Низкий риск</option>
+                <option value="critical">Критический (≥ 52,05%)</option>
+                <option value="red">Высокий (38,24–52,05%)</option>
+                <option value="yellow">Средний (26–38,24%)</option>
+                <option value="green">Низкий (< 26%)</option>
                 <option value="unknown">Нет данных</option>
               </select>
 

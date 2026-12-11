@@ -79,6 +79,7 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
     from: i * 10,
     to: (i + 1) * 10,
     count: 0,
+    critical: 0,
     red: 0,
     yellow: 0,
     green: 0,
@@ -87,7 +88,8 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
   valid.forEach(item => {
     const idx = Math.min(9, Math.max(0, Math.floor(item.riskPct / 10)));
     bins[idx].count += 1;
-    if (item.zone === 'red') bins[idx].red += 1;
+    if (item.zone === 'critical') bins[idx].critical += 1;
+    else if (item.zone === 'red') bins[idx].red += 1;
     else if (item.zone === 'yellow') bins[idx].yellow += 1;
     else bins[idx].green += 1;
   });
@@ -125,7 +127,8 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
     const y = pad.top + plotH - h;
 
     let color = 'var(--green)';
-    if (b.red >= b.yellow && b.red > 0) color = 'var(--red)';
+    if (b.critical > 0 && b.critical >= b.red) color = 'var(--purple)';
+    else if (b.red >= b.yellow && b.red > 0) color = 'var(--red)';
     else if (b.yellow > 0) color = 'var(--yellow)';
 
     const rect = svgEl('rect', {
@@ -135,7 +138,7 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
     bindTooltip(rect, () => `
       <div class="tt-title">Риск ${b.from}% – ${b.to}%</div>
       <div class="tt-row"><span>Скважин:</span><strong>${b.count}</strong></div>
-      <div class="tt-row"><span>Высокий / Средний / Низкий:</span><strong>${b.red} / ${b.yellow} / ${b.green}</strong></div>
+      <div class="tt-row"><span>Крит / Выс / Сред / Низ:</span><strong>${b.critical} / ${b.red} / ${b.yellow} / ${b.green}</strong></div>
     `);
     svg.appendChild(rect);
 
@@ -167,10 +170,9 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
     }, `${label} ${Math.round(pct)}%`));
   };
 
-  drawMarker(threshold, 'var(--yellow)', 'Порог');
-  if (redThreshold !== null && redThreshold !== threshold) {
-    drawMarker(redThreshold, 'var(--red)', 'Высок.');
-  }
+  drawMarker(0.26, 'var(--yellow)', 'Сред.');
+  drawMarker(0.3824, 'var(--red)', 'Выс.');
+  drawMarker(0.5205, 'var(--purple)', 'Крит.');
 
   container.innerHTML = '';
   container.appendChild(svg);
@@ -287,10 +289,10 @@ export function renderRiskMatrixScatter(container, items, hasRegression, onWellC
     const cx = pad.left + (Math.min(100, Math.max(0, p.riskPct)) / 100) * plotW;
     const yVal = getY(p);
     const cy = pad.top + plotH - (Math.min(yMax, Math.max(0, yVal)) / yMax) * plotH;
-    const color = p.zone === 'red' ? 'var(--red)' : p.zone === 'yellow' ? 'var(--yellow)' : 'var(--green)';
+    const color = p.zone === 'critical' ? 'var(--purple)' : p.zone === 'red' ? 'var(--red)' : p.zone === 'yellow' ? 'var(--yellow)' : 'var(--green)';
 
     const dot = svgEl('circle', {
-      cx, cy, r: p.zone === 'red' ? 4.5 : 3.5,
+      cx, cy, r: (p.zone === 'critical' || p.zone === 'red') ? 4.5 : 3.5,
       fill: color, 'fill-opacity': 0.82, stroke: 'var(--surface)', 'stroke-width': 1,
       class: 'chart-dot-interactive',
     });
@@ -361,7 +363,7 @@ export function renderTopRiskWellsChart(container, items, onWellClick) {
   top.forEach((item, idx) => {
     const cy = pad.top + idx * rowH + rowH / 2;
     const barW = Math.max(4, (Math.min(100, item.riskPct) / 100) * plotW);
-    const color = item.zone === 'red' ? 'var(--red)' : item.zone === 'yellow' ? 'var(--yellow)' : 'var(--green)';
+    const color = item.zone === 'critical' ? 'var(--purple)' : item.zone === 'red' ? 'var(--red)' : item.zone === 'yellow' ? 'var(--yellow)' : 'var(--green)';
 
     svg.appendChild(svgEl('text', {
       x: pad.left - 8, y: cy + 4,
@@ -439,7 +441,7 @@ export function renderRateIntervalChart(container, items, onWellClick) {
     const xPred = pad.left + (item.displayRate / maxX) * plotW;
     const xP10 = pad.left + ((item.predP10 ?? item.displayRate) / maxX) * plotW;
     const xP90 = pad.left + ((item.predP90 ?? item.displayRate) / maxX) * plotW;
-    const color = item.zone === 'red' ? 'var(--red)' : item.zone === 'yellow' ? 'var(--yellow)' : 'var(--accent)';
+    const color = item.zone === 'critical' ? 'var(--purple)' : item.zone === 'red' ? 'var(--red)' : item.zone === 'yellow' ? 'var(--yellow)' : 'var(--accent)';
 
     svg.appendChild(svgEl('text', {
       x: pad.left - 8, y: cy + 4,
