@@ -453,6 +453,32 @@ def _run_level1_selection(
         for idx, rec in enumerate(xgb_res):
             cv_rows.append(_cv_row_summary(rec, "f0_best" if idx == 0 else "f0_grid"))
 
+    if config.get("xgboost_thermo"):
+        xt_cfg = config["xgboost_thermo"]
+        xt_feats = tuple(xt_cfg.get("f1_features", ["f_co2_res", "ph_in_situ_res", "delta_si_caco3", "cr_mech_log10"]))
+        xt_grid = _grid_dicts(xt_cfg["grid"])
+        print(
+            f"[Level 1] Running F1_thermo_mono 5x5 CV grid for xgboost_thermo ({len(xt_grid)} configs)...",
+            flush=True,
+        )
+        xt_res = Parallel(n_jobs=n_jobs)(
+            delayed(_evaluate_candidate)(
+                "xgboost", "F1_thermo_mono", xt_feats, {**p, "use_monotone": True, "monotone_mode": "thermo"},
+                X_train, y_train, groups_train, meta_train, cv_seeds, n_splits, seed, False,
+            )
+            for p in xt_grid
+        )
+        xt_res.sort(key=lambda r: (-r["cv_ap_mean"], r["cv_brier_mean"]))
+        xt_top = xt_res[0]
+        xt_top["logo"] = run_logo_audit(
+            lambda p=xt_top["params"], f=xt_feats: build_model_from_spec("xgboost", p, f, seed),
+            X_train, y_train, groups_train, meta_train,
+        )
+        finalists_level1["xgboost_thermo"] = xt_top
+        extra_families.append("xgboost_thermo")
+        for idx, rec in enumerate(xt_res):
+            cv_rows.append(_cv_row_summary(rec, "f1_thermo_best" if idx == 0 else "f1_thermo_grid"))
+
     if config.get("tabpfn"):
         tp_cfg = config["tabpfn"]
         tp_cv_params = {
@@ -487,7 +513,7 @@ def _run_level1_selection(
         member_specs = [
             {
                 "name": m,
-                "family": m,
+                "family": finalists_level1[m]["family"],
                 "params": finalists_level1[m]["params"],
                 "f1_features": finalists_level1[m]["f1_features"],
                 "weight": norm_w[m],
@@ -998,7 +1024,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
     for family in base_order:
         rec = level1["finalists"][family]
         f1_feats = tuple(rec["f1_features"]) or None
-        raw_est = build_model_from_spec(family, rec["params"], f1_feats, random_seed=seed).fit(X_train, y_train)
+        raw_est = build_model_from_spec(rec["family"], rec["params"], f1_feats, random_seed=seed).fit(X_train, y_train)
         cal_est = PlattCalibratedModel.fit_from_oof(raw_est, rec["oof_probs"], y_train)
 
         p_raw = positive_proba(raw_est, X_val)
@@ -1051,7 +1077,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         val_probs_finalists[label] = chosen_p
         level2_finalists[family] = {
             "label": label,
-            "family": family,
+            "family": rec["family"],
             "feature_set": rec["feature_set"],
             "f1_features": rec["f1_features"],
             "params": rec["params"],
@@ -1129,7 +1155,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         serializable_members = [
             {
                 **ms,
-                "calibrated": level2_finalists[ms["family"]]["calibrated"],
+                "calibrated": level2_finalists[ms["name"]]["calibrated"],
             }
             for ms in ens_rec["params"]["members"]
         ]

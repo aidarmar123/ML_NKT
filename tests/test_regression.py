@@ -107,7 +107,7 @@ from src.regression.data import (
     P_WH,
     load_regression_split,
 )
-from src.regression.evaluate import predict_positive
+from src.regression.evaluate import predict_positive, run_loplasto_audit_reg
 from src.regression.features import RegressionFeatureBuilder
 from src.regression.models import (
     IntervalRegressor,
@@ -118,6 +118,7 @@ from src.regression.models import (
     make_huber_reg,
     make_hybrid_reg,
     make_quantile_l1_reg,
+    make_regime_gated_reg,
     make_rf_reg,
     make_ridge_reg,
     make_svr_reg,
@@ -161,6 +162,14 @@ def fitted_reg_models(reg_train_val):
             w_eb=0.50,
             random_seed=42,
         ),
+        "regime_gated": make_regime_gated_reg(
+            eb_params=dict(m_field=1.5, m_do=1.0, m_plast=2.0, stat="mean", target_transform="log", train_cap=25.0),
+            env_feature_set="R_top7",
+            env_train_cap=None,
+            env_target_transform="log",
+            tau_regime=1.25,
+            random_seed=42,
+        ),
     }
     for est in models.values():
         est.fit(X_tr, y_tr)
@@ -172,12 +181,17 @@ def test_no_formula_or_diameter_leakage(reg_train_val):
     X_tr, y_tr, _, X_va, _, _ = reg_train_val
     assert not (FORBIDDEN_REGRESSION_COLUMNS & set(X_tr.columns))
 
-    for fs in ("R1_ext", "R_compact", "R_top7"):
+    for fs in ("R1_ext", "R_compact", "R_top7", "R_top7_hydro", "R_top7_phys"):
         fb = RegressionFeatureBuilder(feature_set=fs).fit(X_tr, y_tr)
         X_a = fb.transform(X_va)
         assert DO not in X_a.columns and FIELD not in X_a.columns and PLAST not in X_a.columns
 
     hier = make_hierarchical_eb(residual_features=(CL,)).fit(X_tr, y_tr)
+    rg = make_regime_gated_reg(
+        eb_params=dict(m_field=1.5, m_do=1.0, m_plast=2.0, stat="mean", target_transform="log", train_cap=25.0),
+        env_feature_set="R_top7_phys",
+        random_seed=42,
+    ).fit(X_tr, y_tr)
     for bad_col in (
         WALL_COL,
         NNO_COL,
@@ -196,6 +210,8 @@ def test_no_formula_or_diameter_leakage(reg_train_val):
             fb.transform(X_bad)
         with pytest.raises(ValueError, match="Forbidden/leakage"):
             hier.predict(X_bad)
+        with pytest.raises(ValueError, match="Forbidden/leakage"):
+            rg.predict(X_bad)
 
 
 def test_unseen_field_and_do_fallback(reg_train_val, fitted_reg_models):
@@ -217,7 +233,7 @@ def test_unseen_field_and_do_fallback(reg_train_val, fitted_reg_models):
         assert p.shape == (4,), f"{name}: wrong shape"
         assert np.all(np.isfinite(p)) and np.all(p > 0.0), f"{name}: invalid predictions"
 
-    for name in ("hier_eb", "hier_resid", "hybrid"):
+    for name in ("hier_eb", "hier_resid", "hybrid", "regime_gated"):
         p, regimes, exps = fitted_reg_models[name].predict_with_details(X_edge)
         assert regimes[0] == "fallback_do"
         assert regimes[1] == "fallback_do"
@@ -277,6 +293,11 @@ def test_determinism(reg_train_val):
         "catboost": lambda: make_catboost_reg("R_compact", depth=2, iterations=80, random_seed=42),
         "track_a_ens": lambda: make_track_a_ensemble("R_compact", train_cap=25.0, random_seed=42),
         "hier_resid": lambda: make_hierarchical_eb(m_field=2.0, m_do=1.0, m_plast=2.0, stat="mean", target_transform="sqrt", train_cap=25.0, residual_features=(CL,)),
+        "regime_gated": lambda: make_regime_gated_reg(
+            eb_params=dict(m_field=1.5, m_do=1.0, m_plast=2.0, stat="mean", target_transform="log", train_cap=25.0),
+            env_feature_set="R_top7",
+            random_seed=42,
+        ),
     }
     for name, b in builders.items():
         p1 = predict_positive(b().fit(X_tr, y_tr), X_va)
@@ -316,3 +337,39 @@ def test_regression_predict_cli_contract(reg_train_val, fitted_reg_models, tmp_p
     assert (out["pred_p10_mm_yr"] <= out["pred_rate_mm_yr"]).all()
     assert (out["pred_rate_mm_yr"] <= out["pred_p90_mm_yr"]).all()
     assert out_csv.exists()
+
+
+def test_regime_gated_hetero_intervals_and_loplasto(reg_train_val, fitted_reg_models):
+    """Tier 1 v4: regime gating decays EB weight on OOD regimes, widens hetero intervals, and LOPlastO runs cleanly."""
+    X_tr, y_tr, g_tr, _, _, _ = reg_train_val
+    rg = fitted_reg_models["regime_gated"]
+
+    # Row 0: in-distribution known formation; Row 1: unseen formation with shifted regime; Row 2: unseen field
+    X_cmp = X_tr.iloc[:3].copy().reset_index(drop=True)
+    X_cmp.loc[1, PLAST] = "UNSEEN_SHALLOW_PLAST"
+    X_cmp.loc[1, "Дебит жидкости, м3/сут"] = 800.0
+    X_cmp.loc[1, "Температура, C"] = 35.0
+    X_cmp.loc[2, DO] = "NEW_DO"
+    X_cmp.loc[2, FIELD] = "NEW_FIELD"
+    X_cmp.loc[2, PLAST] = "NEW_PLAST"
+
+    w, dists, _ = rg._weights_and_diagnostics(X_cmp)
+    assert w[0] > w[1] > w[2]
+    assert dists[2] > dists[0]
+
+    scales_tr = rg.uncertainty_scale(X_tr)
+    iv = IntervalRegressor.fit_from_oof(rg, y_tr, predict_positive(rg, X_tr), oof_scales=scales_tr)
+    assert iv.use_heteroscedastic is True
+    yp, p10, p90 = iv.predict_interval(X_cmp)
+    ratios = p90 / p10
+    assert np.all((p10 > 0) & (p10 <= yp) & (yp <= p90))
+    assert ratios[2] > ratios[0]
+
+    loplasto = run_loplasto_audit_reg(
+        lambda: make_hierarchical_eb(m_field=1.5, m_do=1.0, m_plast=2.0, stat="mean", target_transform="log"),
+        X_tr,
+        y_tr,
+        g_tr,
+    )
+    assert loplasto["n_folds"] >= 1
+    assert np.isfinite(loplasto["r2_log"]) and loplasto["mae"] > 0.0

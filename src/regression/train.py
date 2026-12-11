@@ -38,6 +38,7 @@ from src.regression.evaluate import (
     extract_top_reg_errors,
     predict_positive,
     run_lofo_audit_reg,
+    run_loplasto_audit_reg,
     run_repeated_group_cv_reg,
     run_rounding_audit_reg,
 )
@@ -107,6 +108,7 @@ def _evaluate_reg_candidate(
     n_splits: int,
     random_seed: int,
     outlier_cap: float = 25.0,
+    compute_loplasto: bool = True,
 ) -> dict[str, Any]:
     def factory():
         return build_reg_model_from_spec(family, params, feature_set=feature_set, random_seed=random_seed)
@@ -116,6 +118,7 @@ def _evaluate_reg_candidate(
         cv_seeds=cv_seeds, n_splits=n_splits, outlier_cap=outlier_cap,
     )
     lofo = run_lofo_audit_reg(factory, X_train, y_train, groups_train)
+    loplasto = run_loplasto_audit_reg(factory, X_train, y_train, groups_train) if compute_loplasto else None
     return {
         "track": track,
         "family": family,
@@ -132,7 +135,9 @@ def _evaluate_reg_candidate(
         "cv_rmse_mean": cv["rmse_mean"],
         "cv_bias_mean": cv["bias_mean"],
         "oof_pred": cv["oof_pred_geom_mean"],
+        "oof_scales": cv.get("oof_scales"),
         "lofo": lofo,
+        "loplasto": loplasto,
     }
 
 
@@ -140,6 +145,7 @@ def _cv_row(rec: dict[str, Any], stage: str) -> dict[str, Any]:
     lo = rec["lofo"]["overall"]
     lo_big = rec["lofo"]["large_fields_ge5"]
     lo_sm = rec["lofo"]["small_fields_lt5"]
+    lp = rec.get("loplasto") or {}
     return {
         "stage": stage,
         "track": rec["track"],
@@ -162,6 +168,8 @@ def _cv_row(rec: dict[str, Any], stage: str) -> dict[str, Any]:
         "lofo_medae": lo["medae"],
         "lofo_large_mae": lo_big["mae"],
         "lofo_small_mae": lo_sm["mae"],
+        "loplasto_r2_log": lp.get("r2_log"),
+        "loplasto_mae": lp.get("mae"),
     }
 
 
@@ -171,25 +179,29 @@ def _r2_composite_score(
     r2_trim: float | None,
     mae: float | None,
     lofo_r2_log: float | None = None,
+    loplasto_r2_log: float | None = None,
 ) -> float:
-    """Outlier-resilient R2 composite score (R2_log primary + trimmed R2 + raw R2 + LOFO transfer)."""
+    """Outlier-resilient R2 composite score (R2_log primary + trimmed R2 + raw R2 + LOFO & LOPlastO transfer)."""
     r2 = float(r2_raw) if r2_raw is not None else -999.0
     r2l = float(r2_log) if r2_log is not None else -999.0
     r2t = float(r2_trim) if r2_trim is not None else r2
     m = float(mae) if mae is not None else 999.0
-    lofo_term = 0.25 * float(lofo_r2_log) if lofo_r2_log is not None else 0.0
-    return float(0.45 * r2 + 1.00 * r2l + 0.45 * r2t + lofo_term - 0.03 * m)
+    lofo_term = 0.50 * float(lofo_r2_log) if lofo_r2_log is not None else 0.0
+    lopl_term = 0.25 * float(loplasto_r2_log) if loplasto_r2_log is not None else 0.0
+    return float(0.45 * r2 + 1.00 * r2l + 0.45 * r2t + lofo_term + lopl_term - 0.03 * m)
 
 
 def _rank_key_reg(rec: dict[str, Any]) -> tuple[float, float, float]:
-    """Rank candidates by R2_log-anchored composite score including LOFO transfer."""
+    """Rank candidates by R2_log-anchored composite score including LOFO & LOPlastO transfer."""
     lofo_r2l = rec.get("lofo", {}).get("overall", {}).get("r2_log")
+    lopl_r2l = (rec.get("loplasto") or {}).get("r2_log")
     score = _r2_composite_score(
         rec["cv_r2_mean"],
         rec["cv_r2_log_mean"],
         rec.get("cv_r2_trimmed_mean"),
         rec["cv_mae_mean"],
         lofo_r2_log=lofo_r2l,
+        loplasto_r2_log=lopl_r2l,
     )
     return (-score, -float(rec["cv_r2_log_mean"] or -999.0), rec["lofo"]["overall"]["mae"])
 
@@ -242,7 +254,11 @@ def _run_level1_regression(
     for md, msl, tt in product(rf_g["max_depth"], rf_g["min_samples_leaf"], rf_g["target_transform"]):
         track_a_tasks.append(("rf", "R_compact", {"max_depth": md, "min_samples_leaf": msl, "target_transform": tt, "train_cap": 25.0}))
     et_g = config["et_grid"]
-    tree_feature_sets = [fs for fs in config.get("track_a_feature_sets", ["R_compact", "R_top7"]) if fs in ("R_compact", "R_top7")] or ["R_compact"]
+    tree_feature_sets = [
+        fs
+        for fs in config.get("track_a_feature_sets", ["R_compact", "R_top7"])
+        if fs in ("R_compact", "R_top7", "R_top7_hydro", "R_top7_phys")
+    ] or ["R_compact"]
     for fs_t in tree_feature_sets:
         for md, msl, tt in product(et_g["max_depth"], et_g["min_samples_leaf"], et_g["target_transform"]):
             track_a_tasks.append(("et", fs_t, {"max_depth": md, "min_samples_leaf": msl, "target_transform": tt, "train_cap": 25.0}))
@@ -253,17 +269,18 @@ def _run_level1_regression(
             track_a_tasks.append(
                 ("catboost_rmse", fs_t, {"depth": d, "iterations": it, "learning_rate": lr, "l2_leaf_reg": l2, "target_transform": tt, "train_cap": 25.0})
             )
-    # Track A heterogeneous ensembles (R_compact sqrt + R_top7 log geometric ET+CatBoost)
+    # Track A heterogeneous ensembles (R_compact sqrt + R_top7 / R_top7_hydro / R_top7_phys log geometric ET+CatBoost)
     for inc_r in (False, True):
         track_a_tasks.append(("track_a_ens", "R_compact", {"train_cap": 25.0, "include_ridge": inc_r, "target_transform": "sqrt", "blend_mode": "arith"}))
-    if "R_top7" in tree_feature_sets:
-        for cap_a in (None, 25.0):
-            track_a_tasks.append(("track_a_ens", "R_top7", {"train_cap": cap_a, "include_ridge": False, "target_transform": "log", "blend_mode": "geom"}))
+    for fs_log in ("R_top7", "R_top7_hydro", "R_top7_phys"):
+        if fs_log in tree_feature_sets:
+            for cap_a in (None, 25.0):
+                track_a_tasks.append(("track_a_ens", fs_log, {"train_cap": cap_a, "include_ridge": False, "target_transform": "log", "blend_mode": "geom"}))
 
     print(f"[Level 1] Running Track A (env-only) 5x5 CV + LOFO ({len(track_a_tasks)} configs)...", flush=True)
     track_a_all = Parallel(n_jobs=n_jobs)(
         delayed(_evaluate_reg_candidate)(
-            "Track A", fam, fs, p, X_train, y_train, groups_train, cv_seeds, n_splits, seed, outlier_cap
+            "Track A", fam, fs, p, X_train, y_train, groups_train, cv_seeds, n_splits, seed, outlier_cap, False
         )
         for fam, fs, p in track_a_tasks
     )
@@ -281,9 +298,19 @@ def _run_level1_regression(
     lin_a.sort(key=_rank_key_reg)
     track_a_finalists: dict[str, dict[str, Any]] = {}
     if ens_a:
-        track_a_finalists["track_a_tree_ens"] = ens_a[0]
+        rec_a = ens_a[0]
+        rec_a["loplasto"] = run_loplasto_audit_reg(
+            lambda r=rec_a: build_reg_model_from_spec(r["family"], r["params"], r["feature_set"], seed),
+            X_train, y_train, groups_train,
+        )
+        track_a_finalists["track_a_tree_ens"] = rec_a
     if lin_a:
-        track_a_finalists["track_a_linear"] = lin_a[0]
+        rec_l = lin_a[0]
+        rec_l["loplasto"] = run_loplasto_audit_reg(
+            lambda r=rec_l: build_reg_model_from_spec(r["family"], r["params"], r["feature_set"], seed),
+            X_train, y_train, groups_train,
+        )
+        track_a_finalists["track_a_linear"] = rec_l
 
     # --- Track B: Hierarchical Empirical Bayes (Plast -> Field -> DO -> Global) + within-field Ridge residual ---
     eb_grid = config["hier_eb_grid"]
@@ -495,6 +522,56 @@ def _run_level1_regression(
         "track_b_hybrid": best_hybrid,
     }
 
+    # Tier 1 v4: Regime-gated Empirical Bayes + Track A physics ensemble (prevents blind fallback on unseen formations)
+    rg_cfg = config.get("regime_gated_grid")
+    if rg_cfg:
+        rg_tasks: list[dict[str, Any]] = []
+        for fs_env, st_rg, w_pl, w_fld, w_do, tau in product(
+            rg_cfg.get("env_feature_sets", ["R_top7_hydro"]),
+            rg_cfg.get("eb_stats", ["mean", "trimmed_mean"]),
+            rg_cfg.get("w_known_plast", [0.95]),
+            rg_cfg.get("w_unseen_plast", [0.70]),
+            rg_cfg.get("w_unseen_field", [0.15]),
+            rg_cfg.get("tau_regime", [1.25]),
+        ):
+            eb_p = {**best_eb["params"], "stat": st_rg, "target_transform": "log", "use_duan_smearing": False}
+            rg_tasks.append(
+                {
+                    "eb_params": eb_p,
+                    "env_feature_set": fs_env,
+                    "env_train_cap": 25.0,
+                    "env_include_ridge": False,
+                    "env_target_transform": "log",
+                    "w_known_plast": float(w_pl),
+                    "w_unseen_plast": float(w_fld),
+                    "w_unseen_field": float(w_do),
+                    "tau_regime": float(tau),
+                    "hetero_beta": float(rg_cfg.get("hetero_beta", 0.20)),
+                    "hetero_gamma": float(rg_cfg.get("hetero_gamma", 0.60)),
+                }
+            )
+        print(f"[Level 1] Running Track B RegimeGatedEB 5x5 CV + LOFO + LOPlastO ({len(rg_tasks)} configs)...", flush=True)
+        rg_all = Parallel(n_jobs=n_jobs)(
+            delayed(_evaluate_reg_candidate)(
+                "Track B",
+                "regime_gated",
+                f"regime_gated({p['eb_params']['stat']}+{p['env_feature_set']},tau={p['tau_regime']})",
+                p,
+                X_train,
+                y_train,
+                groups_train,
+                cv_seeds,
+                n_splits,
+                seed,
+                outlier_cap,
+            )
+            for p in rg_tasks
+        )
+        for rec in rg_all:
+            cv_rows.append(_cv_row(rec, "track_b_regime_gated"))
+        rg_all.sort(key=_rank_key_reg)
+        track_b_finalists["track_b_regime_gated"] = rg_all[0]
+
     return {
         "baselines": baselines,
         "best_by_fam_a": best_by_fam_a,
@@ -633,9 +710,14 @@ def _render_reg_report(metrics: dict[str, Any], out_path: Path) -> None:
     ver = metrics["config"].get("version", "v1")
     w(f"# Отчёт по ML-регрессии скорости коррозии НКТ (мм/год, {ver})\n")
     w(f"- **Seed:** `{metrics['config']['random_seed']}` | **Python:** `{metrics['environment']['python_version']}`")
+    iv_desc = (
+        f"гетероскедастичный (базовые квантили `×{math.exp(metrics['winner']['log_q_lo']):.2f} … ×{math.exp(metrics['winner']['log_q_hi']):.2f}`)"
+        if metrics["winner"].get("use_heteroscedastic")
+        else f"множители `×{math.exp(metrics['winner']['log_q_lo']):.2f} … ×{math.exp(metrics['winner']['log_q_hi']):.2f}`"
+    )
     w(
         f"- **Выбранная финальная модель (Трек B, знакомый фонд):** `{metrics['winner']['label']}` "
-        f"(интервал `[P10, P90]`: множители `×{math.exp(metrics['winner']['log_q_lo']):.2f} … ×{math.exp(metrics['winner']['log_q_hi']):.2f}`)"
+        f"(интервал `[P10, P90]`: {iv_desc})"
     )
     w(f"- **Справочный финалист (Трек A, только среда):** `{metrics['track_a_ref']['label']}`\n")
 
@@ -849,7 +931,12 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
     for key, rec in all_finalists_l1.items():
         base = build_reg_model_from_spec(rec["family"], rec["params"], rec["feature_set"], seed).fit(X_train, y_train)
         iv_est = IntervalRegressor.fit_from_oof(
-            base, y_train, rec["oof_pred"], alpha=alpha_iv, track=rec["track"]
+            base,
+            y_train,
+            rec["oof_pred"],
+            alpha=alpha_iv,
+            track=rec["track"],
+            oof_scales=rec.get("oof_scales"),
         )
         y_p, p10, p90, regimes, explanations = iv_est.predict_with_details(X_val)
         m_val = compute_reg_metrics(y_val, y_p, p10, p90)
@@ -862,12 +949,14 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
         label = f"{rec['track']}: {rec['family']} ({rec['feature_set']})"
         fitted_iv[key] = iv_est
         lofo_r2l = rec.get("lofo", {}).get("overall", {}).get("r2_log")
+        lopl_r2l = (rec.get("loplasto") or {}).get("r2_log")
         cv_score = _r2_composite_score(
             rec["cv_r2_mean"],
             rec["cv_r2_log_mean"],
             rec.get("cv_r2_trimmed_mean"),
             rec["cv_mae_mean"],
             lofo_r2_log=lofo_r2l,
+            loplasto_r2_log=lopl_r2l,
         )
         val_score = _r2_composite_score(m_val["r2"], m_val["r2_log"], val_r2_trim, m_val["mae"])
         level2_finalists[key] = {
@@ -879,6 +968,7 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
             "params": rec["params"],
             "log_q_lo": iv_est.log_q_lo,
             "log_q_hi": iv_est.log_q_hi,
+            "use_heteroscedastic": iv_est.use_heteroscedastic,
             "cv_r2_mean": rec["cv_r2_mean"],
             "cv_r2_log_mean": rec["cv_r2_log_mean"],
             "cv_r2_trimmed_mean": rec.get("cv_r2_trimmed_mean"),
@@ -886,12 +976,13 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
             "cv_mae_std": rec["cv_mae_std"],
             "cv_medae_mean": rec["cv_medae_mean"],
             "lofo": rec["lofo"],
+            "loplasto": rec.get("loplasto"),
             "val": m_val,
             "ci95": ci,
             "regimes_val": regimes,
             "explanations_val": explanations,
-            # Higher weight on 5x5 CV + LOFO (0.75) vs small N_val=26 (0.25) to avoid Val-outlier overfitting.
-            "selection_score": float(0.75 * cv_score + 0.25 * val_score),
+            # Balanced 50/50 weight between transfer-aware CV (5x5 + LOFO + LOPlastO) and Validation.
+            "selection_score": float(0.50 * cv_score + 0.50 * val_score),
         }
 
     # Pick Track B winner (must beat Dummy median on LOFO MAE) and Track A reference
@@ -978,7 +1069,7 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
             }
         )
 
-    for b_key in ("track_b_hier_eb", "track_b_hier_resid", "track_b_hybrid"):
+    for b_key in ("track_b_hier_eb", "track_b_hier_resid", "track_b_hybrid", "track_b_regime_gated"):
         if b_key not in level2_finalists:
             continue
         fin = level2_finalists[b_key]
@@ -992,6 +1083,7 @@ def run_train_and_validate_reg(config_path: Path, output_dir: Path, n_jobs: int 
                 "cv_mae_std": fin["cv_mae_std"],
                 "cv_medae_mean": fin["cv_medae_mean"],
                 "lofo": fin["lofo"],
+                "loplasto": fin.get("loplasto"),
                 "val": fin["val"],
                 "val_ci": fin["ci95"],
             }
@@ -1132,7 +1224,13 @@ def run_evaluate_test_reg(artifact_path: Path, output_dir: Path) -> dict[str, An
         lambda: build_reg_model_from_spec(spec["family"], spec["params"], spec["feature_set"], int(spec["random_seed"])),
         X_full, y_full, g_full, cv_seeds=tuple(config["cv_seeds"]), n_splits=int(config["cv_splits"]),
     )
-    ref_iv = IntervalRegressor.fit_from_oof(ref_base, y_full, cv_full["oof_pred_geom_mean"], alpha=float(spec["interval_alpha"]))
+    ref_iv = IntervalRegressor.fit_from_oof(
+        ref_base,
+        y_full,
+        cv_full["oof_pred_geom_mean"],
+        alpha=float(spec["interval_alpha"]),
+        oof_scales=cv_full.get("oof_scales"),
+    )
     p_ref, p10_ref, p90_ref = ref_iv.predict_interval(X_test)
     ref_result = {
         "metrics": compute_reg_metrics(y_test, p_ref, p10_ref, p90_ref),

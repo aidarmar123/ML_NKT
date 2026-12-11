@@ -34,9 +34,19 @@ from src.data import (
     WATER_CUT,
 )
 from src.features import TUBING_INNER_DIAM_M
+from src.thermo import (
+    ATM_TO_BAR,
+    h2s_molecular_fraction,
+    ionic_strength_and_cbe,
+    mechanistic_co2_rate,
+    norsok_co2_fugacity,
+    oddo_tomson_ph_and_si,
+    ramey_wellhead_temp,
+)
 
-# 1 atm = 1.01325 bar (consistent with src/regression/features.py).
-ATM_TO_BAR = 1.01325
+# Coarse midpoints (mg/L) & API RP 14E erosional C (SI) strictly from 4 quantized КВЧ bins (Rounding Audit safe).
+_KVCH_BIN_MID_MG_L: dict[str, float] = {"low": 50.0, "moderate": 200.0, "high": 400.0, "extreme": 800.0}
+_API14E_C_BY_KVCH: dict[str, float] = {"low": 122.0, "moderate": 90.0, "high": 65.0, "extreme": 50.0}
 
 # Exact optional physical / passport columns from data/splits & Данные.xlsx.
 H2S_MG = "H2S, мг/л"
@@ -90,8 +100,8 @@ PhysicsStatus = Literal["full", "partial", "minimal_cls_only"]
 _ZONE_ORDER: dict[str, int] = {"green": 0, "yellow": 1, "red": 2, "critical": 3}
 _COF_RANK: dict[CofLevel, int] = {"low": 1, "medium": 2, "high": 3, "catastrophic": 4}
 
-# Log-odds guardrail limits (prevents double-counting with ML while allowing meaningful corrections).
-MIN_DELTA_LOGIT = -0.55
+# Log-odds guardrail limits (fail-safe: physical layer never artificially discounts ML PoF without field proof).
+MIN_DELTA_LOGIT = 0.0
 MAX_DELTA_LOGIT = 1.00
 
 # RBI risk matrix: (pof_zone, cof_level) -> failure_risk_zone.
@@ -311,12 +321,27 @@ def _build_recommendation(
     else:
         parts.append("Штатный режим эксплуатации и плановый контроль.")
 
-    if feco3_applied:
+    if any(m.code == "P2_PARTIAL_FECO3_LOCALIZATION_RISK" for m in mechanisms):
         parts.append(
-            "Условия для защитной плёнки FeCO₃ оценены по T_пласт; в охлаждённой верхней части колонны НКТ защита может отсутствовать."
+            "Риск неполной плёнки FeCO₃ (охлаждение верхней части колонны НКТ / высокий сдвиг потока / хлориды) — возможна локализация коррозии."
         )
     elif any(m.code == "P1_CACO3_UNDERDEPOSIT" for m in mechanisms):
         parts.append("Риск солеотложения CaCO₃ и подплёночной коррозии — оценить потребность в ингибиторе солеотложения.")
+
+    if any(m.code == "P0_H2S_SOUR_CONTROLLED" for m in mechanisms):
+        parts.append(
+            "Контролируемая H₂S-среда (ISO 15156-2 Region 1–2, сталь в сероводородостойком исполнении) — требуется постоянный контроль ингибирования и герметичности."
+        )
+
+    if any(m.code == "P2_ABRASIVE_SOLIDS_FLUX" for m in mechanisms):
+        parts.append(
+            "Высокий массовый вынос мехпримесей — повышенный риск абразивно-коррозионного износа муфт и ниппельных соединений."
+        )
+
+    if any(m.code == "P2_SRB_MIC_RISK" for m in mechanisms):
+        parts.append(
+            "Благоприятные условия для СВБ (SO₄²⁻ ≥ 50 мг/л, T ≤ 60 °C) — рекомендован микробиологический анализ на СВБ и оценка биоцидной обработки."
+        )
 
     if "h2s_low_wc_condensation_ssc_risk" in warnings:
         parts.append(
@@ -378,6 +403,16 @@ def evaluate_well_physics(
     co3 = _to_float(_lookup_raw(row, CO3)[1])
     ion_vals = [_to_float(_lookup_raw(row, ion)[1]) for ion in IONS]
     ion_sum_7 = sum(ion_vals) if all(v is not None for v in ion_vals) else None  # type: ignore[arg-type]
+    ionic_strength: float | None = None
+    cbe_val: float | None = None
+    if all(v is not None and v >= 0.0 for v in ion_vals):
+        I_arr, cbe_arr = ionic_strength_and_cbe(*(np.array([float(v)]) for v in ion_vals))  # type: ignore[arg-type]
+        if math.isfinite(float(I_arr[0])):
+            ionic_strength = float(I_arr[0])
+        if math.isfinite(float(cbe_arr[0])):
+            cbe_val = float(cbe_arr[0])
+            if abs(cbe_val) > 0.15:
+                warnings.append("water_ion_charge_imbalance")
 
     # --- 2. Parse optional physical / passport columns with presence tracking ---
     has_h2s_mol, h2s_mol_raw = _lookup_raw(row, H2S_MOL)
@@ -409,11 +444,16 @@ def evaluate_well_physics(
     has_st_mid, st_mid_raw = _lookup_raw(row, STEEL_MID)
     has_st_bot, st_bot_raw = _lookup_raw(row, STEEL_BOT)
     has_steel_cols = has_st_top or has_st_mid or has_st_bot
+    st_top_clean = _to_clean_str(st_top_raw) if has_st_top else None
+    st_mid_clean = _to_clean_str(st_mid_raw) if has_st_mid else None
+    st_bot_clean = _to_clean_str(st_bot_raw) if has_st_bot else None
     worst_steel, top_steel, steel_ssc_class, top_susceptible = _evaluate_steel_sections(
-        _to_clean_str(st_top_raw) if has_st_top else None,
-        _to_clean_str(st_mid_raw) if has_st_mid else None,
-        _to_clean_str(st_bot_raw) if has_st_bot else None,
+        st_top_clean,
+        st_mid_clean,
+        st_bot_clean,
     )
+    if len({g for g in (st_top_clean, st_mid_clean, st_bot_clean) if g is not None}) > 1:
+        warnings.append("mixed_steel_grades")
 
     # Track completeness of the 5 optional physics groups.
     optional_groups = {
@@ -465,7 +505,13 @@ def evaluate_well_physics(
         else None
     )
 
-    # Partial pressures in bar (1 atm = 1.01325 bar).
+    # Partial pressures in bar (1 atm = 1.01325 bar) + NORSOK M-506 fugacity & Ramey T_wh.
+    t_wh_ramey_c: float | None = None
+    if temp_c is not None and pump_depth is not None and pump_depth >= 0.0 and q_liq is not None and q_liq >= 0.0:
+        tw_arr = ramey_wellhead_temp(np.array([temp_c]), np.array([pump_depth]), np.array([q_liq]))
+        if math.isfinite(float(tw_arr[0])):
+            t_wh_ramey_c = float(tw_arr[0])
+
     pco2_res_bar = (
         p_res_valid * ATM_TO_BAR * co2_mol / 100.0
         if (p_res_valid is not None and co2_mol is not None and co2_mol >= 0.0)
@@ -476,18 +522,75 @@ def evaluate_well_physics(
         if (p_wh_valid is not None and co2_mol is not None and co2_mol >= 0.0)
         else None
     )
+    fco2_res_bar: float | None = None
+    if p_res_valid is not None and temp_c is not None and co2_mol is not None and co2_mol >= 0.0:
+        fc_arr = norsok_co2_fugacity(np.array([p_res_valid * ATM_TO_BAR]), np.array([temp_c]), np.array([co2_mol]))
+        if math.isfinite(float(fc_arr[0])):
+            fco2_res_bar = float(fc_arr[0])
+    fco2_wh_bar: float | None = None
+    if p_wh_valid is not None and temp_c is not None and co2_mol is not None and co2_mol >= 0.0:
+        t_wh_eff = t_wh_ramey_c if t_wh_ramey_c is not None else max(15.0, 0.5 * temp_c + 0.5 * min(15.0, temp_c))
+        fc_w = norsok_co2_fugacity(np.array([(p_wh_valid + 1.0) * ATM_TO_BAR]), np.array([t_wh_eff]), np.array([co2_mol]))
+        if math.isfinite(float(fc_w[0])):
+            fco2_wh_bar = float(fc_w[0])
+
+    # Oddo-Tomson (1982/1994) brine in-situ pH & CaCO3 saturation index SI at reservoir and wellhead.
+    I_eff = ionic_strength if ionic_strength is not None else 0.5
+    ph_in_situ_res: float | None = None
+    si_caco3_res: float | None = None
+    if fco2_res_bar is not None and fco2_res_bar > 0.0 and temp_c is not None and p_res_valid is not None and hco3 is not None:
+        ph_arr, si_arr = oddo_tomson_ph_and_si(
+            np.array([temp_c]),
+            np.array([p_res_valid * ATM_TO_BAR]),
+            np.array([I_eff]),
+            np.array([hco3]),
+            np.array([ca if ca is not None else np.nan]),
+            np.array([fco2_res_bar]),
+        )
+        if math.isfinite(float(ph_arr[0])):
+            ph_in_situ_res = float(ph_arr[0])
+        if math.isfinite(float(si_arr[0])):
+            si_caco3_res = float(si_arr[0])
+
+    si_caco3_wh: float | None = None
+    if fco2_wh_bar is not None and fco2_wh_bar > 0.0 and temp_c is not None and p_wh_valid is not None and hco3 is not None and ca is not None:
+        t_wh_eff = t_wh_ramey_c if t_wh_ramey_c is not None else max(15.0, 0.5 * temp_c + 0.5 * min(15.0, temp_c))
+        _, si_w_arr = oddo_tomson_ph_and_si(
+            np.array([t_wh_eff]),
+            np.array([(p_wh_valid + 1.0) * ATM_TO_BAR]),
+            np.array([I_eff]),
+            np.array([hco3]),
+            np.array([ca]),
+            np.array([fco2_wh_bar]),
+        )
+        if math.isfinite(float(si_w_arr[0])):
+            si_caco3_wh = float(si_w_arr[0])
+    delta_si_caco3 = (si_caco3_wh - si_caco3_res) if (si_caco3_wh is not None and si_caco3_res is not None) else None
+
     ph2s_res_bar = (
         p_res_valid * ATM_TO_BAR * h2s_mol / 100.0
         if (p_res_valid is not None and h2s_mol is not None and h2s_mol >= 0.0)
         else None
     )
     ph2s_wh_bar = (
-        p_wh_valid * ATM_TO_BAR * h2s_mol / 100.0
+        (p_wh_valid + 1.0) * ATM_TO_BAR * h2s_mol / 100.0
         if (p_wh_valid is not None and h2s_mol is not None and h2s_mol >= 0.0)
         else None
     )
     ph2s_candidates = [v for v in (ph2s_res_bar, ph2s_wh_bar) if v is not None]
     ph2s_max_bar = max(ph2s_candidates) if ph2s_candidates else None
+
+    # Acid-gas regime ratio pCO2 / pH2S (= y_CO2 / y_H2S by Dalton's law; diagnostic metric only).
+    co2_h2s_ratio: float | None = None
+    acid_gas_regime: str | None = None
+    if co2_mol is not None and co2_mol > 0.0 and h2s_mol is not None and h2s_mol > 0.0:
+        co2_h2s_ratio = co2_mol / h2s_mol
+        if co2_h2s_ratio > 500.0:
+            acid_gas_regime = "co2_dominated"
+        elif co2_h2s_ratio >= 20.0:
+            acid_gas_regime = "mixed_co2_h2s"
+        else:
+            acid_gas_regime = "h2s_dominated"
 
     # P3.2 chemical consistency checks.
     if h2s_mg is not None and h2s_mol is not None:
@@ -541,14 +644,17 @@ def evaluate_well_physics(
     else:
         warnings.append("lsi_incomplete_ions")
 
-    # Effective depth & oil rate for CoF (P2.2) + anomaly check.
+    # Effective depth, relative pump depth & oil rate for CoF (P2.2) + anomaly check.
     effective_depth_m: float | None = None
+    rel_pump_depth: float | None = None
     if pump_depth is not None and well_depth is not None:
         if pump_depth > well_depth:
             warnings.append("pump_depth_exceeds_well_depth")
             effective_depth_m = max(pump_depth, well_depth)
         else:
             effective_depth_m = pump_depth
+            if pump_depth >= 0.0 and well_depth > 0.0:
+                rel_pump_depth = pump_depth / well_depth
     elif pump_depth is not None:
         effective_depth_m = pump_depth
     elif well_depth is not None:
@@ -560,31 +666,62 @@ def evaluate_well_physics(
         else None
     )
 
-    # P2.3 Wellhead gas-liquid mixture velocity proxy (guarded against WC -> 100% and sub-atmospheric gauge P_wh).
+    # P2.3 Multiphase mixture velocity, API RP 14E erosional velocity, coupling shear & coarse Salama solids flux.
+    # Remains valid at WC >= 98% (v_sg -> 0, v_mix -> v_sl_proxy).
     v_mix_wh_proxy: float | None = None
+    rho_m_wh: float | None = None
+    v_e_api14e_ms: float | None = None
+    v_mix_to_ve_ratio: float | None = None
+    tau_w_local_pa: float | None = None
     high_gas_velocity_flag = False
-    if (
-        gor is not None
-        and gor > 0.0
-        and p_wh_valid is not None
-        and wc is not None
-        and wc < 98.0
-        and q_oil_m3_day is not None
-        and q_oil_m3_day > 0.0
-        and area_m2 is not None
-        and v_sl_proxy is not None
-        and temp_c is not None
-    ):
-        if p_wh_valid < 1.0:
-            warnings.append("p_wh_sub_atmospheric_gauge_assumed")
-        # Treat wellhead pressure as gauge (+1.0 atm -> absolute) to avoid 1/P blow-up near 0 atm.
-        p_wh_abs_atm = p_wh_valid + 1.0
-        t_wh_k = max(293.15, 0.5 * (temp_c + 273.15) + 0.5 * 293.15)
-        q_gas_std = q_oil_m3_day * 0.85 * gor
-        q_gas_wh = q_gas_std * (1.0 / p_wh_abs_atm) * (t_wh_k / 293.15) * 0.9
-        v_sg_wh = (q_gas_wh / 86400.0) / area_m2
-        v_mix_wh_proxy = v_sl_proxy + v_sg_wh
-        high_gas_velocity_flag = v_mix_wh_proxy >= 10.0
+    if v_sl_proxy is not None:
+        wc_eff = wc if (wc is not None and 0.0 <= wc <= 100.0) else 50.0
+        rho_w_eff = water_density if (water_density is not None and 950.0 <= water_density <= 1300.0) else 1020.0
+        rho_l = 850.0 * (1.0 - wc_eff / 100.0) + rho_w_eff * (wc_eff / 100.0)
+        v_mix_wh_proxy = v_sl_proxy
+        rho_m_wh = rho_l
+        if p_wh_valid is not None and temp_c is not None and area_m2 is not None:
+            if p_wh_valid < 1.0:
+                warnings.append("p_wh_sub_atmospheric_gauge_assumed")
+            p_wh_abs_atm = p_wh_valid + 1.0
+            t_wh_k = (
+                (t_wh_ramey_c + 273.15)
+                if t_wh_ramey_c is not None
+                else max(293.15, 0.5 * (temp_c + 273.15) + 0.5 * 293.15)
+            )
+            if gor is not None and gor > 0.0 and q_oil_m3_day is not None and q_oil_m3_day > 0.0 and wc_eff < 99.5:
+                q_gas_std = q_oil_m3_day * 0.85 * gor
+                q_gas_wh = q_gas_std * (1.0 / p_wh_abs_atm) * (t_wh_k / 293.15) * 0.9
+                v_sg_wh = (q_gas_wh / 86400.0) / area_m2
+                v_mix_wh_proxy = v_sl_proxy + v_sg_wh
+                rho_g_wh = 0.75 * p_wh_abs_atm * (293.15 / t_wh_k)
+                rho_m_wh = (rho_l * v_sl_proxy + rho_g_wh * v_sg_wh) / max(v_mix_wh_proxy, 1e-6)
+        c_api = _API14E_C_BY_KVCH.get(kvch_bin, 100.0) if kvch_bin is not None else 100.0
+        v_e_api14e_ms = c_api / math.sqrt(max(rho_m_wh, 1.0))
+        v_mix_to_ve_ratio = v_mix_wh_proxy / max(v_e_api14e_ms, 1e-3)
+        tau_w_pa = 0.5 * 0.005 * rho_m_wh * (v_mix_wh_proxy ** 2)
+        tau_w_local_pa = 3.5 * tau_w_pa  # Disturbed-flow multiplier at tubing couplings/nipples
+        high_gas_velocity_flag = (v_mix_wh_proxy >= 10.0) or (v_mix_to_ve_ratio >= 0.85)
+
+    m_s_coarse_kg_d: float | None = None
+    salama_idx: float | None = None
+    if q_liq is not None and q_liq >= 0.0 and kvch_bin is not None:
+        m_s_coarse_kg_d = q_liq * _KVCH_BIN_MID_MG_L[kvch_bin] / 1000.0
+        if v_mix_wh_proxy is not None and d_in is not None and rho_m_wh is not None:
+            salama_idx = (m_s_coarse_kg_d * (v_mix_wh_proxy ** 2)) / max((d_in ** 2) * rho_m_wh, 1e-6)
+
+    cr_mech_mm_yr: float | None = None
+    if temp_c is not None and fco2_res_bar is not None and ph_in_situ_res is not None:
+        tau_in = (tau_w_local_pa / 3.5) if tau_w_local_pa is not None else 5.0
+        cr_arr = mechanistic_co2_rate(
+            np.array([temp_c]),
+            np.array([fco2_res_bar]),
+            np.array([ph_in_situ_res]),
+            np.array([I_eff]),
+            tau_w_pa=np.array([tau_in]),
+        )
+        if math.isfinite(float(cr_arr[0])):
+            cr_mech_mm_yr = float(cr_arr[0])
 
     # --- 4. P0: Hard Safety Overrides & HSE CoF ---
     p0_override: Literal["none", "red", "critical"] = "none"
@@ -604,25 +741,35 @@ def evaluate_well_physics(
         (has_h2s_mol and h2s_mol == 0.0) and (has_h2s_mg and h2s_mg == 0.0)
     )
 
+    iso_h2s_region: str | None = None
     if h2s_present:
         if wc is not None and wc < 5.0:
             # Low WC never weakens P0.1 (condensation in upper tubing + local water segregation + gas HSE).
             warnings.append("h2s_low_wc_condensation_ssc_risk")
         ph2s_val = ph2s_max_bar or 0.0
         h2s_mg_val = h2s_mg or 0.0
-        is_non_sour_steel = steel_ssc_class in {"ssc_high_risk", "ssc_moderate_risk", "unknown"}
+        ph_eff_h2s = ph_in_situ_res if ph_in_situ_res is not None else (ph if ph is not None else 6.5)
+        alpha0_h2s = h2s_molecular_fraction(ph_eff_h2s, temp_c)
+        h2s_aq_free = h2s_mg_val * alpha0_h2s
 
-        # P0.1 Critical SSC / ISO 15156-2 Region 3 triggers.
-        crit_region3_non_sour = (ph2s_val >= 0.1 or h2s_mg_val >= 50.0) and is_non_sour_steel
-        crit_high_strength = (ph2s_val >= 0.003 or h2s_mg_val >= 10.0) and steel_ssc_class == "ssc_high_risk"
-        crit_extreme_sour = ph2s_val >= 1.0
+        # ISO 15156-2 Fig. 1 region mapping by (pH_eff, pH2S) + molecular H2S(aq) fallback.
+        is_region3 = (
+            ph2s_val >= 1.0
+            or (ph2s_val >= 0.1 and ph_eff_h2s <= 5.5)
+            or (ph2s_val >= 0.01 and ph_eff_h2s <= 3.5)
+            or h2s_aq_free >= 50.0
+        )
+        is_region12 = (not is_region3) and (
+            ph2s_val >= 0.003 or h2s_aq_free >= 5.0 or h2s_mg_val >= 10.0
+        )
+        iso_h2s_region = "region_3" if is_region3 else ("region_1_2" if is_region12 else "region_0")
 
-        if crit_region3_non_sour or crit_high_strength or crit_extreme_sour:
+        if steel_ssc_class == "ssc_high_risk" and (is_region3 or is_region12):
             p0_override = "critical"
             reason = (
-                f"Сероводородная среда (pH2S={ph2s_val:.4f} бар, H2S={h2s_mg_val:.1f} мг/л), "
-                f"класс стали={steel_ssc_class}"
-                + (f" (верх={top_steel})" if top_steel else "")
+                f"Высокопрочная сталь ({steel_ssc_class}"
+                + (f", верх={top_steel}" if top_steel else "")
+                + f") в H₂S-среде ISO 15156-2 ({iso_h2s_region}, pH2S={ph2s_val:.4f} бар, pH_eff={ph_eff_h2s:.2f})"
             )
             override_reasons.append(reason)
             _raise_cof("catastrophic", "h2s_ssc_toxic_release")
@@ -635,38 +782,122 @@ def evaluate_well_physics(
                     summary_ru=f"Критичный риск SSC/выброса H₂S (ISO 15156-2): {reason}.",
                 )
             )
-        elif ph2s_val >= 0.003 or h2s_mg_val >= 5.0:
-            p0_override = "red"
-            reason = (
-                f"Кислая H₂S-среда (pH2S={ph2s_val:.4f} бар, H2S={h2s_mg_val:.1f} мг/л), "
-                f"класс стали={steel_ssc_class}"
-            )
-            override_reasons.append(reason)
-            if ph2s_wh_bar is not None and ph2s_wh_bar >= 0.01:
-                _raise_cof("catastrophic", "h2s_wellhead_toxic_release")
+        elif steel_ssc_class in {"ssc_moderate_risk", "unknown"}:
+            if is_region3 or ph2s_val >= 0.1:
+                p0_override = "critical"
+                reason = (
+                    f"Тяжёлая H₂S-среда ISO 15156-2 ({iso_h2s_region}, pH2S={ph2s_val:.4f} бар, "
+                    f"H2S_free={h2s_aq_free:.1f} мг/л, pH_eff={ph_eff_h2s:.2f}), класс стали={steel_ssc_class}"
+                    + (f" (верх={top_steel})" if top_steel else "")
+                )
+                override_reasons.append(reason)
+                _raise_cof("catastrophic", "h2s_ssc_toxic_release")
+                mechanisms.append(
+                    TriggeredMechanism(
+                        code="P0_H2S_SSC_CRITICAL",
+                        priority="P0",
+                        effect="override_critical",
+                        delta_logit=0.0,
+                        summary_ru=f"Критичный риск SSC/выброса H₂S (ISO 15156-2): {reason}.",
+                    )
+                )
+            elif is_region12:
+                p0_override = "red"
+                reason = (
+                    f"Кислая H₂S-среда ISO 15156-2 ({iso_h2s_region}, pH2S={ph2s_val:.4f} бар, "
+                    f"pH_eff={ph_eff_h2s:.2f}), нестойкая сталь={steel_ssc_class}"
+                )
+                override_reasons.append(reason)
+                if ph2s_wh_bar is not None and ph2s_wh_bar >= 0.01:
+                    _raise_cof("catastrophic", "h2s_wellhead_toxic_release")
+                else:
+                    _raise_cof("high", "h2s_sour_service")
+                mechanisms.append(
+                    TriggeredMechanism(
+                        code="P0_H2S_SOUR_RED",
+                        priority="P0",
+                        effect="override_red",
+                        delta_logit=0.0,
+                        summary_ru=f"Порог сероводородной среды ISO 15156-2 превышен: {reason}.",
+                    )
+                )
             else:
-                _raise_cof("high", "h2s_sour_service")
-            mechanisms.append(
-                TriggeredMechanism(
-                    code="P0_H2S_SOUR_RED",
-                    priority="P0",
-                    effect="override_red",
-                    delta_logit=0.0,
-                    summary_ru=f"Порог сероводородной среды ISO 15156-2 превышен: {reason}.",
+                _raise_cof("high", "h2s_trace_present")
+                mechanisms.append(
+                    TriggeredMechanism(
+                        code="P0_H2S_TRACE",
+                        priority="P0",
+                        effect="cof",
+                        delta_logit=0.0,
+                        summary_ru=f"Следовые количества H₂S (pH2S={ph2s_val:.5f} бар, H2S={h2s_mg_val:.1f} мг/л): повышенный HSE-контроль.",
+                    )
                 )
-            )
         else:
-            # Trace H2S > 0 below 0.003 bar & < 5 mg/l: still raise CoF to high & block FeCO3.
-            _raise_cof("high", "h2s_trace_present")
-            mechanisms.append(
-                TriggeredMechanism(
-                    code="P0_H2S_TRACE",
-                    priority="P0",
-                    effect="cof",
-                    delta_logit=0.0,
-                    summary_ru=f"Следовые количества H₂S (pH2S={ph2s_val:.5f} бар, H2S={h2s_mg_val:.1f} мг/л): повышенный HSE-контроль, демпфирование FeCO₃ отключено.",
+            # sour_resistant steel (L-80, C-90, T-95, Ес/Кс/Лс with confirmed top section):
+            # Separate mechanical SSC PoF from toxic HSE CoF per ISO 15156-2.
+            if ph2s_val >= 1.0:
+                p0_override = "critical"
+                reason = (
+                    f"Экстремальная H₂S-среда (pH2S={ph2s_val:.4f} бар ≥ 1.0 бар) даже для стойкой стали {steel_ssc_class}"
                 )
-            )
+                override_reasons.append(reason)
+                _raise_cof("catastrophic", "h2s_ssc_toxic_release")
+                mechanisms.append(
+                    TriggeredMechanism(
+                        code="P0_H2S_SSC_CRITICAL",
+                        priority="P0",
+                        effect="override_critical",
+                        delta_logit=0.0,
+                        summary_ru=f"Критичный HSE/SSC риск H₂S (ISO 15156-2 Region 3): {reason}.",
+                    )
+                )
+            elif is_region3:
+                p0_override = "red"
+                reason = (
+                    f"H₂S-среда ISO 15156-2 Region 3 (pH2S={ph2s_val:.4f} бар, H2S_free={h2s_aq_free:.1f} мг/л, "
+                    f"pH_eff={ph_eff_h2s:.2f}) на стали {steel_ssc_class}"
+                )
+                override_reasons.append(reason)
+                _raise_cof("catastrophic", "h2s_region3_sour_service")
+                mechanisms.append(
+                    TriggeredMechanism(
+                        code="P0_H2S_SOUR_RED",
+                        priority="P0",
+                        effect="override_red",
+                        delta_logit=0.0,
+                        summary_ru=f"Тяжёлая H₂S-среда Region 3 (риск HIC/FeS-питтинга): {reason}.",
+                    )
+                )
+            elif is_region12:
+                # Qualified sour-resistant steel in Region 1-2: NO PoF override, escalate HSE CoF only.
+                if (ph2s_wh_bar is not None and ph2s_wh_bar >= 0.01) or h2s_mg_val >= 50.0:
+                    _raise_cof("catastrophic", "h2s_wellhead_toxic_release")
+                else:
+                    _raise_cof("high", "h2s_sour_service_controlled")
+                mechanisms.append(
+                    TriggeredMechanism(
+                        code="P0_H2S_SOUR_CONTROLLED",
+                        priority="P0",
+                        effect="cof",
+                        delta_logit=0.0,
+                        summary_ru=(
+                            f"Контролируемая H₂S-среда ISO 15156-2 ({iso_h2s_region}, pH2S={ph2s_val:.4f} бар, "
+                            f"pH_eff={ph_eff_h2s:.2f}) на сероводородостойкой стали ({top_steel or steel_ssc_class}): "
+                            f"барьер SSC выполнен, повышен HSE CoF."
+                        ),
+                    )
+                )
+            else:
+                _raise_cof("high", "h2s_trace_present")
+                mechanisms.append(
+                    TriggeredMechanism(
+                        code="P0_H2S_TRACE",
+                        priority="P0",
+                        effect="cof",
+                        delta_logit=0.0,
+                        summary_ru=f"Следовые количества H₂S (pH2S={ph2s_val:.5f} бар, H2S={h2s_mg_val:.1f} мг/л): повышенный HSE-контроль.",
+                    )
+                )
 
     # P0.2 High-energy wellhead depressurization (CoF escalation).
     if p_wh_valid is not None:
@@ -706,19 +937,23 @@ def evaluate_well_physics(
     p1_local_or_erosion_flag = False
     rapid_through_wall_flag = False
 
-    # P1.1 CO2 aggressiveness in aqueous contact.
+    # P1.1 CO2 aggressiveness in aqueous contact (using NORSOK fugacity & Oddo-Tomson in-situ pH when available).
     if wc is not None:
+        co2_res_eff = fco2_res_bar if fco2_res_bar is not None else pco2_res_bar
+        co2_wh_eff = fco2_wh_bar if fco2_wh_bar is not None else pco2_wh_bar
+        ph_co2_eff = ph_in_situ_res if ph_in_situ_res is not None else ph
         severe_co2 = (
-            (pco2_res_bar is not None and pco2_res_bar >= 2.0)
-            or (pco2_wh_bar is not None and pco2_wh_bar >= 0.5)
+            (co2_res_eff is not None and co2_res_eff >= 1.5)
+            or (co2_wh_eff is not None and co2_wh_eff >= 0.4)
         )
         moderate_co2 = (
-            pco2_res_bar is not None and 0.2 <= pco2_res_bar < 2.0
+            co2_res_eff is not None and 0.2 <= co2_res_eff < 1.5
         ) or (
-            pco2_res_bar is None and pco2_wh_bar is None and co2_mg is not None and co2_mg >= 200.0
+            co2_res_eff is None and co2_wh_eff is None and co2_mg is not None and co2_mg >= 200.0
         )
         if severe_co2 and wc >= 30.0:
-            d_co2 = 0.45 if (wc >= 70.0 and ph is not None and ph < 7.0) else 0.30
+            ph_acid_thr = 6.0 if ph_in_situ_res is not None else 7.0
+            d_co2 = 0.45 if (wc >= 70.0 and ph_co2_eff is not None and ph_co2_eff < ph_acid_thr) else 0.30
             delta_raw += d_co2
             mechanisms.append(
                 TriggeredMechanism(
@@ -728,12 +963,12 @@ def evaluate_well_physics(
                     delta_logit=d_co2,
                     summary_ru=(
                         f"Тяжёлый CO₂-режим в водной фазе "
-                        f"(pCO₂_пл={pco2_res_bar or 0.0:.2f} бар, pCO₂_устье={pco2_wh_bar or 0.0:.2f} бар, "
-                        f"WC={wc:.1f}%, pH={ph if ph is not None else float('nan'):.2f})."
+                        f"(fCO₂_пл={co2_res_eff or 0.0:.2f} бар, fCO₂_устье={co2_wh_eff or 0.0:.2f} бар, "
+                        f"WC={wc:.1f}%, pH_eff={ph_co2_eff if ph_co2_eff is not None else float('nan'):.2f})."
                     ),
                 )
             )
-        elif moderate_co2 and wc >= 50.0 and ph is not None and ph < 6.5:
+        elif moderate_co2 and wc >= 50.0 and ph_co2_eff is not None and ph_co2_eff < (5.5 if ph_in_situ_res is not None else 6.5):
             delta_raw += 0.20
             mechanisms.append(
                 TriggeredMechanism(
@@ -741,11 +976,11 @@ def evaluate_well_physics(
                     priority="P1",
                     effect="increase_pof",
                     delta_logit=0.20,
-                    summary_ru=f"Кислая CO₂-среда при высокой обводнённости (WC={wc:.1f}%, pH={ph:.2f}).",
+                    summary_ru=f"Кислая CO₂-среда при высокой обводнённости (WC={wc:.1f}%, pH_eff={ph_co2_eff:.2f}).",
                 )
             )
 
-    # P1.2 Chloride pitting (Larson-Skold) & CaCO3 under-deposit warning.
+    # P1.2 Chloride pitting (Larson-Skold, temperature-differentiated kinetics) & CaCO3 under-deposit warning.
     chloride_pitting = (
         cl is not None
         and cl >= 15_000.0
@@ -755,32 +990,48 @@ def evaluate_well_physics(
         and wc >= 30.0
     )
     if chloride_pitting:
-        delta_raw += 0.25
+        d_pit = 0.15 if (temp_c is not None and temp_c < 60.0) else 0.25
+        delta_raw += d_pit
         p1_local_or_erosion_flag = True
         mechanisms.append(
             TriggeredMechanism(
                 code="P1_CHLORIDE_PITTING",
                 priority="P1",
                 effect="increase_pof",
-                delta_logit=0.25,
+                delta_logit=d_pit,
                 summary_ru=(
                     f"Риск локального хлоридного питтинга и пробоя плёнок "
-                    f"(Cl⁻={cl:.0f} мг/л, Larson–Skold={larson_skold_idx:.1f}, WC={wc:.1f}%)."
+                    f"(Cl⁻={cl:.0f} мг/л, Larson–Skold={larson_skold_idx:.1f}, WC={wc:.1f}%"
+                    + (f", T={temp_c:.0f} °C" if temp_c is not None else "")
+                    + ")."
                 ),
             )
         )
 
-    caco3_underdeposit = (
-        ca is not None
-        and ca >= 500.0
-        and hco3 is not None
-        and hco3 >= 500.0
-        and ph is not None
-        and ph >= 7.5
-        and temp_c is not None
-        and temp_c >= 60.0
-    ) or (lsi_proxy is not None and lsi_proxy >= 13.5)
+    # CaCO3 scaling / under-deposit corrosion warning via Oddo-Tomson SI (fallback to legacy lsi_proxy).
+    if si_caco3_res is not None or si_caco3_wh is not None:
+        caco3_underdeposit = (
+            (si_caco3_res is not None and si_caco3_res >= 0.8)
+            or (si_caco3_wh is not None and si_caco3_wh >= 0.8)
+            or (delta_si_caco3 is not None and delta_si_caco3 >= 0.5 and (si_caco3_wh or -9.0) >= 0.2)
+        )
+    else:
+        caco3_underdeposit = (
+            ca is not None
+            and ca >= 500.0
+            and hco3 is not None
+            and hco3 >= 500.0
+            and ph is not None
+            and ph >= 7.5
+            and temp_c is not None
+            and temp_c >= 60.0
+        ) or (lsi_proxy is not None and lsi_proxy >= 13.5)
     if caco3_underdeposit:
+        si_desc = (
+            f"SI_OT(пл={si_caco3_res:+.2f}" + (f", устье={si_caco3_wh:+.2f}" if si_caco3_wh is not None else "") + ")"
+            if si_caco3_res is not None
+            else f"LSI_proxy={lsi_proxy or 0.0:.2f}"
+        )
         mechanisms.append(
             TriggeredMechanism(
                 code="P1_CACO3_UNDERDEPOSIT",
@@ -788,22 +1039,46 @@ def evaluate_well_physics(
                 effect="warning",
                 delta_logit=0.0,
                 summary_ru=(
-                    f"Высокая склонность к отложению CaCO₃ (LSI_proxy={lsi_proxy or 0.0:.2f}): "
+                    f"Высокая склонность к отложению CaCO₃ ({si_desc}): "
                     f"возможна подплёночная коррозия, не засчитывается как защитная плёнка."
                 ),
             )
         )
 
-    # P1.3 Hydrodynamic erosion-corrosion & film stripping (v_sl_proxy × coarse kvch_bin).
-    film_stripping_condition = (
-        (v_sl_proxy is not None and v_sl_proxy >= 1.5)
-        or (kvch_bin in {"high", "extreme"})
-        or (kvch_bin == "moderate" and v_sl_proxy is not None and v_sl_proxy >= 1.0)
-        or high_gas_velocity_flag
-    )
+    # P2.4 Potential SRB / MIC biological corrosion conditions (diagnostic warning only, delta_logit=0).
+    if (
+        so4 is not None
+        and so4 >= 50.0
+        and temp_c is not None
+        and temp_c <= 60.0
+        and wc is not None
+        and wc >= 30.0
+        and ph is not None
+        and 5.5 <= ph <= 9.0
+    ):
+        mechanisms.append(
+            TriggeredMechanism(
+                code="P2_SRB_MIC_RISK",
+                priority="P2",
+                effect="warning",
+                delta_logit=0.0,
+                summary_ru=(
+                    f"Условия развития сульфатвосстанавливающих бактерий (СВБ/MIC): "
+                    f"SO₄²⁻={so4:.0f} мг/л, T={temp_c:.0f} °C, pH={ph:.2f}, WC={wc:.1f}%."
+                ),
+            )
+        )
+
+    # P1.3 Hydrodynamic erosion-corrosion & film stripping (API RP 14E + v_sl_proxy × coarse kvch_bin + Salama flux).
     if wc is not None and v_sl_proxy is not None:
-        if v_sl_proxy >= 1.5 and kvch_bin in {"high", "extreme"} and wc >= 30.0:
-            d_er = 0.50 if (v_sl_proxy >= 2.0 and kvch_bin == "extreme") else 0.35
+        api_severe = (
+            v_mix_to_ve_ratio is not None
+            and v_mix_to_ve_ratio >= 1.0
+            and kvch_bin in {"high", "extreme"}
+            and wc >= 30.0
+        )
+        if (v_sl_proxy >= 1.5 and kvch_bin in {"high", "extreme"} and wc >= 30.0) or api_severe:
+            d_er = 0.50 if ((v_sl_proxy >= 2.0 and kvch_bin == "extreme") or api_severe) else 0.35
             delta_raw += d_er
             p1_local_or_erosion_flag = True
             mechanisms.append(
@@ -813,8 +1088,9 @@ def evaluate_well_physics(
                     effect="increase_pof",
                     delta_logit=d_er,
                     summary_ru=(
-                        f"Эрозионно-коррозионный срыв плёнки: v_sl={v_sl_proxy:.2f} м/с, "
-                        f"абразив КВЧ={kvch_bin}, WC={wc:.1f}%."
+                        f"Эрозионно-коррозионный срыв плёнки: v_sl={v_sl_proxy:.2f} м/с"
+                        + (f", v_m/v_e={v_mix_to_ve_ratio:.2f}" if v_mix_to_ve_ratio is not None else "")
+                        + f", абразив КВЧ={kvch_bin}, WC={wc:.1f}%."
                     ),
                 )
             )
@@ -831,8 +1107,10 @@ def evaluate_well_physics(
                 )
             )
 
-    # P2.3 Gas-abrasive erosion boost when high wellhead gas velocity coincides with high КВЧ.
-    if high_gas_velocity_flag and kvch_bin in {"high", "extreme"}:
+    # P2.3 Gas-abrasive erosion boost (API RP 14E v_mix/v_e >= 0.85 or v_mix >= 10 m/s with high КВЧ).
+    if high_gas_velocity_flag and kvch_bin in {"high", "extreme"} and not any(
+        m.code == "P1_EROSION_CORROSION" for m in mechanisms
+    ):
         delta_raw += 0.20
         p1_local_or_erosion_flag = True
         mechanisms.append(
@@ -842,48 +1120,67 @@ def evaluate_well_physics(
                 effect="increase_pof",
                 delta_logit=0.20,
                 summary_ru=(
-                    f"Высокая газожидкостная скорость на устье (v_mix={v_mix_wh_proxy:.1f} м/с) "
-                    f"при высоком абразиве (КВЧ={kvch_bin}): риск газоабразивного износа."
+                    f"Высокая газожидкостная скорость на устье (v_mix={v_mix_wh_proxy or 0.0:.1f} м/с"
+                    + (f", v_m/v_e={v_mix_to_ve_ratio:.2f}" if v_mix_to_ve_ratio is not None else "")
+                    + f") при высоком абразиве (КВЧ={kvch_bin}): риск газоабразивного износа."
                 ),
             )
         )
 
-    # P1.4 Protective FeCO3 film damping (strict 6-condition fail-safe check).
-    feco3_protection_applied = False
+    # P2.5 Abrasive solids mass flux / coupling disturbed-flow diagnostic warning (delta_logit=0, Rounding Audit safe).
     if (
-        h2s_confirmed_zero
-        and not h2s_present
-        and temp_c is not None
-        and temp_c >= 70.0
-        and ph is not None
-        and ph >= 7.0
-        and hco3 is not None
-        and hco3 >= 300.0
-        and pco2_res_bar is not None
-        and 0.05 <= pco2_res_bar <= 2.0
-        and cl is not None
-        and cl < 10_000.0
-        and ls_complete
-        and larson_skold_idx is not None
-        and larson_skold_idx < 5.0
-        and v_sl_proxy is not None
-        and v_sl_proxy <= 1.0
-        and not film_stripping_condition
-        and kvch_bin == "low"
+        m_s_coarse_kg_d is not None
+        and m_s_coarse_kg_d >= 50.0
+        and wc is not None
+        and wc >= 50.0
+        and (
+            (tau_w_local_pa is not None and tau_w_local_pa >= 12.0)
+            or (v_sl_proxy is not None and v_sl_proxy >= 0.8)
+        )
     ):
-        d_feco3 = -0.45 if temp_c >= 80.0 else -0.25
-        delta_raw += d_feco3
-        feco3_protection_applied = True
         mechanisms.append(
             TriggeredMechanism(
-                code="P1_FECO3_PROTECTIVE_FILM",
-                priority="P1",
-                effect="dampen_pof",
-                delta_logit=d_feco3,
+                code="P2_ABRASIVE_SOLIDS_FLUX",
+                priority="P2",
+                effect="warning",
+                delta_logit=0.0,
                 summary_ru=(
-                    f"Условия формирования защитной плёнки FeCO₃ (T={temp_c:.0f} °C, pH={ph:.2f}, "
-                    f"HCO₃⁻={hco3:.0f} мг/л, Cl⁻={cl:.0f} мг/л, LS={larson_skold_idx:.2f}, "
-                    f"v_sl={v_sl_proxy:.2f} м/с, КВЧ=low, H₂S=0)."
+                    f"Высокий абразивный вынос (m_s≈{m_s_coarse_kg_d:.0f} кг/сут по бину КВЧ={kvch_bin}"
+                    + (f", τ_муфта≈{tau_w_local_pa:.1f} Па" if tau_w_local_pa is not None else "")
+                    + "): повышенный риск износа муфт/ниппелей."
+                ),
+            )
+        )
+
+    # P1.4 Fail-safe FeCO3 film policy: NEVER artificially discount ML PoF without field [Fe2+] & thickness proof.
+    # Instead emit diagnostic warning when hot tubing cools in upper section or experiences film-disrupting shear/Cl-.
+    feco3_protection_applied = False
+    co2_for_film = fco2_res_bar if fco2_res_bar is not None else pco2_res_bar
+    if (
+        not h2s_present
+        and temp_c is not None
+        and temp_c >= 75.0
+        and co2_for_film is not None
+        and co2_for_film >= 0.1
+        and wc is not None
+        and wc >= 30.0
+        and (
+            (t_wh_ramey_c is not None and t_wh_ramey_c < 60.0)
+            or (tau_w_local_pa is not None and tau_w_local_pa >= 15.0)
+            or (cl is not None and cl >= 15_000.0)
+        )
+    ):
+        mechanisms.append(
+            TriggeredMechanism(
+                code="P2_PARTIAL_FECO3_LOCALIZATION_RISK",
+                priority="P2",
+                effect="warning",
+                delta_logit=0.0,
+                summary_ru=(
+                    f"Риск неравномерной плёнки FeCO₃ и локального питтинга (T_пл={temp_c:.0f} °C"
+                    + (f", T_устье≈{t_wh_ramey_c:.0f} °C" if t_wh_ramey_c is not None else "")
+                    + (f", Cl⁻={cl:.0f} мг/л" if cl is not None else "")
+                    + ")."
                 ),
             )
         )
@@ -965,12 +1262,30 @@ def evaluate_well_physics(
     metrics: dict[str, float | str | None] = {
         "pco2_res_bar": _round_opt(pco2_res_bar, 4),
         "pco2_wh_bar": _round_opt(pco2_wh_bar, 4),
+        "fco2_res_bar": _round_opt(fco2_res_bar, 4),
+        "fco2_wh_bar": _round_opt(fco2_wh_bar, 4),
+        "ph_in_situ_res": _round_opt(ph_in_situ_res, 3),
+        "ionic_strength_mol_l": _round_opt(ionic_strength, 3),
+        "cbe_pct": _round_opt(cbe_val * 100.0 if cbe_val is not None else None, 2),
+        "si_caco3_res": _round_opt(si_caco3_res, 3),
+        "si_caco3_wh": _round_opt(si_caco3_wh, 3),
+        "delta_si_caco3": _round_opt(delta_si_caco3, 3),
+        "t_wh_ramey_c": _round_opt(t_wh_ramey_c, 1),
+        "cr_mech_mm_yr": _round_opt(cr_mech_mm_yr, 3),
         "ph2s_res_bar": _round_opt(ph2s_res_bar, 5),
         "ph2s_wh_bar": _round_opt(ph2s_wh_bar, 5),
+        "iso_h2s_region": iso_h2s_region,
+        "co2_h2s_ratio": _round_opt(co2_h2s_ratio, 2),
+        "acid_gas_regime": acid_gas_regime,
         "larson_skold_idx": _round_opt(larson_skold_idx, 3),
         "lsi_proxy": _round_opt(lsi_proxy, 3),
         "v_sl_proxy_ms": _round_opt(v_sl_proxy, 4),
         "v_mix_wh_proxy_ms": _round_opt(v_mix_wh_proxy, 3),
+        "v_e_api14e_ms": _round_opt(v_e_api14e_ms, 3),
+        "v_mix_to_ve_ratio": _round_opt(v_mix_to_ve_ratio, 3),
+        "tau_w_local_pa": _round_opt(tau_w_local_pa, 2),
+        "m_s_coarse_kg_d": _round_opt(m_s_coarse_kg_d, 1),
+        "salama_idx": _round_opt(salama_idx, 3),
         "kvch_bin": kvch_bin,
         "worst_steel_grade": worst_steel,
         "top_steel_grade": top_steel,
@@ -978,6 +1293,7 @@ def evaluate_well_physics(
         "top_section_susceptible": top_susceptible,
         "wall_mm": _round_opt(wall_mm, 2),
         "effective_depth_m": _round_opt(effective_depth_m, 1),
+        "rel_pump_depth": _round_opt(rel_pump_depth, 4),
         "q_oil_m3_day": _round_opt(q_oil_m3_day, 2),
         "est_breakthrough_yr": _round_opt(est_breakthrough_yr, 2),
         "pred_p90_mm_yr": _round_opt(pred_p90_mm_yr, 3),

@@ -15,7 +15,7 @@ from sklearn.metrics import (
     root_mean_squared_error,
 )
 
-from src.regression.data import CA, CL, DO, FIELD, FLOW, PH, TEMP, WC, WELL
+from src.regression.data import CA, CL, DO, FIELD, FLOW, PH, PLAST, TEMP, WC, WELL
 from src.regression.features import apply_regression_rounding_audit
 
 
@@ -90,11 +90,14 @@ def run_repeated_group_cv_reg(
     uniq_wells = np.sort(np.unique(g_arr))
     repeat_metrics: list[dict[str, Any]] = []
     oof_stack = np.zeros((len(cv_seeds), len(X)), dtype=float)
+    scale_stack = np.ones((len(cv_seeds), len(X)), dtype=float)
+    has_scales = False
 
     for r_idx, seed in enumerate(cv_seeds):
         perm = np.random.default_rng(seed).permutation(uniq_wells)
         folds = np.array_split(perm, n_splits)
         oof = np.full(len(X), np.nan, dtype=float)
+        sc_oof = np.ones(len(X), dtype=float)
         for va_wells in folds:
             va_mask = np.isin(g_arr, va_wells)
             tr_mask = ~va_mask
@@ -102,14 +105,19 @@ def run_repeated_group_cv_reg(
             est = model_factory()
             est.fit(X.iloc[tr_mask], y.iloc[tr_mask])
             oof[va_mask] = predict_positive(est, X.iloc[va_mask])
+            if hasattr(est, "uncertainty_scale"):
+                sc_oof[va_mask] = np.asarray(est.uncertainty_scale(X.iloc[va_mask]), dtype=float)
+                has_scales = True
         assert np.all(np.isfinite(oof)), "Missing OOF predictions in regression CV!"
         oof_stack[r_idx] = oof
+        scale_stack[r_idx] = sc_oof
         m = compute_reg_metrics(y_arr, oof)
         m["r2_trimmed"] = float(r2_score(y_arr[trim_mask], oof[trim_mask])) if np.sum(trim_mask) >= 2 else None
         repeat_metrics.append(m)
 
     summary: dict[str, Any] = {
         "oof_pred_geom_mean": np.exp(np.mean(np.log(oof_stack), axis=0)),
+        "oof_scales": np.mean(scale_stack, axis=0) if has_scales else None,
         "repeat_metrics": repeat_metrics,
     }
     for key in ("r2", "r2_log", "r2_trimmed", "mae", "medae", "rmse", "bias"):
@@ -148,6 +156,42 @@ def run_lofo_audit_reg(
         "large_fields_ge5": compute_reg_metrics(y.iloc[large_mask], oof[large_mask]),
         "small_fields_lt5": compute_reg_metrics(y.iloc[small_mask], oof[small_mask]),
     }
+
+
+def run_loplasto_audit_reg(
+    model_factory: Callable[[], Any],
+    X: pd.DataFrame,
+    y: pd.Series,
+    groups: pd.Series,
+) -> dict[str, Any]:
+    """Leave-One-Formation-Out audit within multi-formation fields (tests unseen-formation transfer)."""
+    g_arr = groups.astype(str).to_numpy()
+    f_arr = X[FIELD].astype(str).to_numpy()
+    pl_arr = X[PLAST].astype(str).to_numpy()
+    oof = np.full(len(X), np.nan, dtype=float)
+    eval_mask = np.zeros(len(X), dtype=bool)
+    n_folds = 0
+
+    for field in np.sort(np.unique(f_arr)):
+        plasts = np.sort(np.unique(pl_arr[f_arr == field]))
+        if len(plasts) < 2:
+            continue
+        for pl in plasts:
+            va_mask = (f_arr == field) & (pl_arr == pl)
+            va_wells = set(g_arr[va_mask])
+            tr_mask = (~va_mask) & (~np.isin(g_arr, list(va_wells)))
+            if int(tr_mask.sum()) < 10:
+                continue
+            assert not (set(g_arr[tr_mask]) & va_wells), f"LOPlastO well leakage on {field}/{pl}"
+            est = model_factory()
+            est.fit(X.iloc[tr_mask], y.iloc[tr_mask])
+            oof[va_mask] = predict_positive(est, X.iloc[va_mask])
+            eval_mask |= va_mask
+            n_folds += 1
+
+    m = compute_reg_metrics(y.iloc[eval_mask], oof[eval_mask])
+    m["n_folds"] = n_folds
+    return m
 
 
 def cluster_bootstrap_ci_reg(

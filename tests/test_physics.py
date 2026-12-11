@@ -97,7 +97,8 @@ def test_p0_h2s_ssc_critical_and_red_overrides():
     assert res.feco3_protection_applied is False
     assert any(m.code == "P0_H2S_SSC_CRITICAL" for m in res.triggered_mechanisms)
 
-    # 2. Sour-resistant steel ('L-80') with moderate pH2S (~0.05 bar) -> RED floor, never green
+    # 2. Sour-resistant steel ('L-80') in ISO 15156-2 Region 1-2 (~0.05 bar, moderate pH) ->
+    #    NO PoF red override (barrier satisfied), HSE CoF raised -> controlled sour service (green/yellow, never false red)
     row_l80 = _base_feco3_safe_well()
     row_l80[H2S_MOL] = 0.05
     row_l80[H2S_MG] = 15.0
@@ -106,10 +107,21 @@ def test_p0_h2s_ssc_critical_and_red_overrides():
     row_l80[STEEL_MID] = "L-80"
     row_l80[STEEL_BOT] = "L-80"
     res_l80 = evaluate_well_physics(row_l80, prob_corrosion=0.05, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
-    assert res_l80.failure_risk_zone == "red"
-    assert res_l80.risk_override_applied is True
+    assert res_l80.failure_risk_zone in {"green", "yellow"}
+    assert res_l80.risk_override_applied is False
+    assert res_l80.cof_level in {"high", "catastrophic"}
     assert res_l80.feco3_protection_applied is False
-    assert any(m.code == "P0_H2S_SOUR_RED" for m in res_l80.triggered_mechanisms)
+    assert any(m.code == "P0_H2S_SOUR_CONTROLLED" for m in res_l80.triggered_mechanisms)
+
+    # 2b. Non-sour carbon steel ('К') in same Region 1-2 -> RED override still enforced!
+    row_k = dict(row_l80)
+    row_k[STEEL_TOP] = "К"
+    row_k[STEEL_MID] = "К"
+    row_k[STEEL_BOT] = "К"
+    res_k = evaluate_well_physics(row_k, prob_corrosion=0.05, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    assert res_k.failure_risk_zone == "red"
+    assert res_k.risk_override_applied is True
+    assert any(m.code == "P0_H2S_SOUR_RED" for m in res_k.triggered_mechanisms)
 
     # 3. Extreme pH2S >= 1.0 bar -> CRITICAL even on sour-resistant steel
     row_ext = dict(row_l80)
@@ -139,16 +151,19 @@ def test_p0_high_energy_wellhead_cof_and_stub_guard():
     assert res_stub.metrics["pco2_wh_bar"] is None
 
 
-def test_feco3_protective_film_positive_and_counterexamples():
-    # 1. Positive case: all 6 conditions met -> FeCO3 damping applied (-0.45)
+def test_feco3_failsafe_no_pof_damping_and_localization_warning():
+    # 1. Fail-safe policy: FeCO3 never artificially discounts ML PoF (delta_logit >= 0 always).
+    #    When hot tubing cools at upper section (low Q -> T_wh_ramey < 60 C), emit localization warning.
     row = _base_feco3_safe_well()
+    row[FLOW] = 20.0  # low rate -> strong upper-tubing cooling
     res = evaluate_well_physics(row, prob_corrosion=0.40, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
-    assert res.feco3_protection_applied is True
-    assert math.isclose(res.physics_delta_logit, -0.45, abs_tol=1e-6)
-    assert res.adjusted_pof_score < 0.40
-    assert "верхней части колонны" in res.engineering_recommendation
+    assert res.feco3_protection_applied is False
+    assert res.physics_delta_logit >= 0.0
+    assert res.adjusted_pof_score >= 0.40 - 1e-9
+    assert any(m.code == "P2_PARTIAL_FECO3_LOCALIZATION_RISK" for m in res.triggered_mechanisms)
+    assert "неполной плёнки FeCO₃" in res.engineering_recommendation
 
-    # 2. Counterexample: high Cl- and Larson-Skold (like failed C02_332) -> NO FeCO3 damping, chloride pitting active
+    # 2. High Cl- and Larson-Skold -> chloride pitting active
     row_cl = _base_feco3_safe_well()
     row_cl[CL] = 24_000.0
     row_cl[HCO3] = 500.0
@@ -157,14 +172,14 @@ def test_feco3_protective_film_positive_and_counterexamples():
     assert any(m.code == "P1_CHLORIDE_PITTING" for m in res_cl.triggered_mechanisms)
     assert res_cl.physics_delta_logit > 0.0
 
-    # 3. Fail-safe counterexample: missing КВЧ -> FeCO3 damping blocked!
+    # 3. Missing КВЧ -> explicit warning
     row_no_kvch = _base_feco3_safe_well()
     del row_no_kvch[KVCH]
     res_no_kvch = evaluate_well_physics(row_no_kvch, prob_corrosion=0.40, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
     assert res_no_kvch.feco3_protection_applied is False
     assert "abrasion_unchecked" in res_no_kvch.data_quality_warnings
 
-    # 4. Fail-safe counterexample: missing H2S -> FeCO3 damping blocked!
+    # 4. Missing H2S -> explicit warning
     row_no_h2s = _base_feco3_safe_well()
     del row_no_h2s[H2S_MOL]
     del row_no_h2s[H2S_MG]
@@ -172,19 +187,25 @@ def test_feco3_protective_film_positive_and_counterexamples():
     assert res_no_h2s.feco3_protection_applied is False
     assert "h2s_ssc_unchecked" in res_no_h2s.data_quality_warnings
 
-    # 5. Erosion-corrosion counterexample: high velocity + high КВЧ -> blocks FeCO3 and increases PoF
+    # 5. Erosion-corrosion + Salama abrasive flux: high velocity + high КВЧ increases PoF and emits flux warning
     row_er = _base_feco3_safe_well()
     row_er[FLOW] = 600.0   # v_sl ≈ 2.3 m/s
     row_er[KVCH] = 600.0   # extreme
     res_er = evaluate_well_physics(row_er, prob_corrosion=0.30, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
     assert res_er.feco3_protection_applied is False
     assert any(m.code == "P1_EROSION_CORROSION" for m in res_er.triggered_mechanisms)
+    assert any(m.code == "P2_ABRASIVE_SOLIDS_FLUX" for m in res_er.triggered_mechanisms)
     assert res_er.physics_delta_logit >= 0.50
 
-    # 6. Guardrail 2: confident ML red (>=0.70) with FeCO3 never drops to green
-    res_hi = evaluate_well_physics(row, prob_corrosion=0.72, yellow_threshold=0.62, red_threshold=0.70)
-    assert res_hi.feco3_protection_applied is True
-    assert res_hi.failure_risk_zone != "green"
+    # 6. High water-cut (WC=99%) still computes valid v_mix_wh_proxy & API RP 14E ratio (no None dropout)
+    row_wc99 = _base_feco3_safe_well()
+    row_wc99[WATER_CUT] = 99.0
+    row_wc99[FLOW] = 400.0
+    res_wc99 = evaluate_well_physics(row_wc99, prob_corrosion=0.25, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    assert res_wc99.metrics["v_mix_wh_proxy_ms"] is not None and res_wc99.metrics["v_mix_wh_proxy_ms"] > 1.0
+    assert res_wc99.metrics["v_mix_to_ve_ratio"] is not None
+    assert res_wc99.metrics["ph_in_situ_res"] is not None
+    assert res_wc99.metrics["cr_mech_mm_yr"] is not None
 
 
 def test_kvch_rounding_invariance():
@@ -286,15 +307,15 @@ def test_p0_h2s_low_water_cut_does_not_cancel_override():
 
 def test_p1_partial_ion_handling():
     """Verify physically sound partial-ion behavior for Larson-Skold and LSI."""
-    # 1. CO32- missing at pH < 8.3 -> safely assumed 0, LS computed, FeCO3 still eligible
+    # 1. CO32- missing at pH < 8.3 -> safely assumed 0, LS computed
     r_co3_low = _base_feco3_safe_well()
     r_co3_low[CO3] = np.nan
     res1 = evaluate_well_physics(r_co3_low, prob_corrosion=0.40, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
     assert "co3_assumed_zero_low_ph" in res1.data_quality_warnings
     assert res1.metrics["larson_skold_idx"] is not None
-    assert res1.feco3_protection_applied is True
+    assert res1.feco3_protection_applied is False
 
-    # 2. CO32- missing at pH >= 8.3 -> warning + blocks FeCO3
+    # 2. CO32- missing at pH >= 8.3 -> warning
     r_co3_hi = _base_feco3_safe_well()
     r_co3_hi[PH] = 8.6
     r_co3_hi[CO3] = np.nan
@@ -361,4 +382,101 @@ def test_p2_sub_atmospheric_gauge_guard_and_p02_vs_p23_orthogonality():
     assert not any(m.code == "P0_HIGH_PRESSURE_COF" for m in res_exp.triggered_mechanisms)
     assert res_exp.metrics["v_mix_wh_proxy_ms"] is not None and res_exp.metrics["v_mix_wh_proxy_ms"] >= 10.0
     assert res_exp.feco3_protection_applied is False
+
+
+def test_p2_srb_mic_warning_and_zero_pof_shift():
+    # Cold well with SO4 >= 50 mg/L -> SRB warning with delta_logit=0 and recommendation
+    row = _base_feco3_safe_well()
+    row[TEMP] = 25.0
+    row[SO4] = 80.0
+    res = evaluate_well_physics(row, prob_corrosion=0.20, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    srb = [m for m in res.triggered_mechanisms if m.code == "P2_SRB_MIC_RISK"]
+    assert len(srb) == 1
+    assert srb[0].effect == "warning" and srb[0].delta_logit == 0.0
+    assert math.isclose(res.physics_delta_logit, 0.0, abs_tol=1e-9)
+    assert "СВБ" in res.engineering_recommendation
+
+    # Hot well (T > 60 °C) -> mesophilic SRB warning must not trigger
+    row_hot = dict(row)
+    row_hot[TEMP] = 75.0
+    res_hot = evaluate_well_physics(row_hot, prob_corrosion=0.20, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    assert not any(m.code == "P2_SRB_MIC_RISK" for m in res_hot.triggered_mechanisms)
+
+
+def test_acid_gas_co2_h2s_regime_ratio():
+    # Zero H2S -> None
+    r0 = _base_feco3_safe_well()
+    res0 = evaluate_well_physics(r0, prob_corrosion=0.20, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    assert res0.metrics["co2_h2s_ratio"] is None
+    assert res0.metrics["acid_gas_regime"] is None
+
+    # Ratio > 500 -> co2_dominated
+    r_co2 = _base_feco3_safe_well()
+    r_co2[CO2_MOL] = 2.0
+    r_co2[H2S_MOL] = 0.002  # ratio = 1000
+    res_co2 = evaluate_well_physics(r_co2, prob_corrosion=0.20, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    assert res_co2.metrics["co2_h2s_ratio"] == 1000.0
+    assert res_co2.metrics["acid_gas_regime"] == "co2_dominated"
+
+    # Ratio in [20, 500] -> mixed_co2_h2s
+    r_mix = _base_feco3_safe_well()
+    r_mix[CO2_MOL] = 1.0
+    r_mix[H2S_MOL] = 0.01  # ratio = 100
+    res_mix = evaluate_well_physics(r_mix, prob_corrosion=0.20, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    assert res_mix.metrics["co2_h2s_ratio"] == 100.0
+    assert res_mix.metrics["acid_gas_regime"] == "mixed_co2_h2s"
+
+    # Ratio < 20 -> h2s_dominated
+    r_h2s = _base_feco3_safe_well()
+    r_h2s[CO2_MOL] = 0.5
+    r_h2s[H2S_MOL] = 0.1  # ratio = 5
+    res_h2s = evaluate_well_physics(r_h2s, prob_corrosion=0.20, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    assert res_h2s.metrics["co2_h2s_ratio"] == 5.0
+    assert res_h2s.metrics["acid_gas_regime"] == "h2s_dominated"
+
+
+def test_chloride_pitting_temperature_differentiation():
+    def _pit_well(temp_val):
+        r = _base_feco3_safe_well()
+        r[CL] = 24_000.0
+        r[HCO3] = 500.0
+        r[TEMP] = temp_val
+        r[CO2_MOL] = 0.05  # avoid severe CO2 overlap
+        return r
+
+    res_hot = evaluate_well_physics(_pit_well(80.0), prob_corrosion=0.30, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    res_cold = evaluate_well_physics(_pit_well(20.0), prob_corrosion=0.30, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    res_na = evaluate_well_physics(_pit_well(np.nan), prob_corrosion=0.30, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+
+    m_hot = next(m for m in res_hot.triggered_mechanisms if m.code == "P1_CHLORIDE_PITTING")
+    m_cold = next(m for m in res_cold.triggered_mechanisms if m.code == "P1_CHLORIDE_PITTING")
+    m_na = next(m for m in res_na.triggered_mechanisms if m.code == "P1_CHLORIDE_PITTING")
+    assert math.isclose(m_hot.delta_logit, 0.25, abs_tol=1e-9)
+    assert math.isclose(m_cold.delta_logit, 0.15, abs_tol=1e-9)
+    assert math.isclose(m_na.delta_logit, 0.25, abs_tol=1e-9)
+
+
+def test_mixed_steel_grades_warning_and_rel_pump_depth():
+    # Uniform steel + valid depths
+    r_uni = _base_feco3_safe_well()
+    r_uni[TEMP] = 40.0  # disable FeCO3 so delta_logit stays 0
+    res_uni = evaluate_well_physics(r_uni, prob_corrosion=0.25, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    assert "mixed_steel_grades" not in res_uni.data_quality_warnings
+    assert math.isclose(res_uni.metrics["rel_pump_depth"], 1200.0 / 1400.0, abs_tol=1e-4)
+
+    # Mixed carbon steels -> informational warning only, zero PoF shift
+    r_mix = dict(r_uni)
+    r_mix[STEEL_TOP] = "Е"
+    r_mix[STEEL_BOT] = "К"
+    res_mix = evaluate_well_physics(r_mix, prob_corrosion=0.25, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    assert "mixed_steel_grades" in res_mix.data_quality_warnings
+    assert math.isclose(res_mix.physics_delta_logit, res_uni.physics_delta_logit, abs_tol=1e-9)
+
+    # Anomalous pump_depth > well_depth -> rel_pump_depth guarded to None
+    r_anom = dict(r_uni)
+    r_anom[PUMP_DEPTH] = 1600.0
+    r_anom[WELL_DEPTH] = 1400.0
+    res_anom = evaluate_well_physics(r_anom, prob_corrosion=0.25, yellow_threshold=YELLOW_THR, red_threshold=RED_THR)
+    assert "pump_depth_exceeds_well_depth" in res_anom.data_quality_warnings
+    assert res_anom.metrics["rel_pump_depth"] is None
 

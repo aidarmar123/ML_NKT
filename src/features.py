@@ -21,16 +21,27 @@ from src.data import (
     FLOW,
     HCO3,
     IONS,
+    MG,
     MISSING_CATEGORY,
+    NA_K,
     NUMERIC_FEATURES,
     P_RES,
     P_WH,
     PH,
     SO4,
+    TEMP,
     TUBING_DIAM,
     WATER_CUT,
     WATER_FLOW,
     assert_no_forbidden_columns,
+)
+from src.thermo import (
+    ATM_TO_BAR,
+    emulsion_water_wetting,
+    ionic_strength_and_cbe,
+    mechanistic_co2_rate,
+    norsok_co2_fugacity,
+    oddo_tomson_ph_and_si,
 )
 
 # Inner tubing diameters (m) by nominal GOST/API outer diameter (mm).
@@ -55,14 +66,36 @@ F1_FEATURE_NAMES: tuple[str, ...] = (
     "p_wh_low_flag",
     "pco2_wh",
     "pco2_res",
+    "ionic_strength",
+    "f_co2_res",
+    "f_co2_wh",
+    "ph_in_situ_res",
+    "si_caco3_res",
+    "delta_si_caco3",
+    "cr_mech_log10",
+    "tau_w_liq",
+    "water_wetting",
 )
+F1_THERMO_CORE: tuple[str, ...] = ("f_co2_res", "ph_in_situ_res", "delta_si_caco3", "cr_mech_log10")
 
 # Skewed non-negative features eligible for log1p in linear models (TZ 4.1).
 LOG1P_BASE_FEATURES: frozenset[str] = frozenset(
     (*IONS, FLOW, WATER_FLOW, P_WH, P_RES, CO2, CO2_MOL)
 )
 LOG1P_F1_FEATURES: frozenset[str] = frozenset(
-    ("cl_hco3_molar", "larson_skold_idx", "ion_sum_7", "v_sl_proxy", "v_sw_proxy", "pco2_wh", "pco2_res")
+    (
+        "cl_hco3_molar",
+        "larson_skold_idx",
+        "ion_sum_7",
+        "v_sl_proxy",
+        "v_sw_proxy",
+        "pco2_wh",
+        "pco2_res",
+        "ionic_strength",
+        "f_co2_res",
+        "f_co2_wh",
+        "tau_w_liq",
+    )
 )
 
 
@@ -102,6 +135,39 @@ def _compute_f1_columns(df: pd.DataFrame) -> dict[str, pd.Series]:
     pco2_wh = p_wh.where(p_wh.gt(0.1)) * co2_mol / 100.0
     pco2_res = df[P_RES].where(df[P_RES].gt(0)) * co2_mol / 100.0
 
+    # Tier 1 brine thermodynamics (NORSOK M-506 fugacity, Oddo-Tomson in-situ pH & SI, Sechenov, shear, wetting).
+    t_c = df[TEMP].to_numpy(dtype=float)
+    wc_arr = df[WATER_CUT].to_numpy(dtype=float)
+    v_sl_arr = v_sl_proxy.to_numpy(dtype=float)
+    p_res_bar = df[P_RES].where(df[P_RES].gt(0)).to_numpy(dtype=float) * ATM_TO_BAR
+    p_wh_bar = (p_wh.where(p_wh.gt(0.1)).to_numpy(dtype=float) + 1.0) * ATM_TO_BAR
+    t_wh_est = np.maximum(15.0, 0.5 * t_c + 0.5 * np.minimum(15.0, t_c))
+    y_co2_arr = co2_mol.to_numpy(dtype=float)
+
+    I_arr, _ = ionic_strength_and_cbe(
+        df[CA].to_numpy(dtype=float),
+        df[MG].to_numpy(dtype=float),
+        df[NA_K].to_numpy(dtype=float),
+        df[CL].to_numpy(dtype=float),
+        df[SO4].to_numpy(dtype=float),
+        df[HCO3].to_numpy(dtype=float),
+        df[CO3].to_numpy(dtype=float),
+    )
+    I_eff = np.where(np.isfinite(I_arr), I_arr, 0.5)
+    f_co2_res_arr = norsok_co2_fugacity(p_res_bar, t_c, y_co2_arr)
+    f_co2_wh_arr = norsok_co2_fugacity(p_wh_bar, t_wh_est, y_co2_arr)
+    ph_is_res_arr, si_res_arr = oddo_tomson_ph_and_si(
+        t_c, p_res_bar, I_eff, df[HCO3].to_numpy(dtype=float), df[CA].to_numpy(dtype=float), f_co2_res_arr
+    )
+    _, si_wh_arr = oddo_tomson_ph_and_si(
+        t_wh_est, p_wh_bar, I_eff, df[HCO3].to_numpy(dtype=float), df[CA].to_numpy(dtype=float), f_co2_wh_arr
+    )
+    rho_l = 850.0 * np.clip(1.0 - wc_arr / 100.0, 0.0, 1.0) + 1020.0 * np.clip(wc_arr / 100.0, 0.0, 1.0)
+    tau_w_arr = 0.5 * 0.005 * rho_l * (v_sl_arr ** 2)
+    w_wet_arr = emulsion_water_wetting(wc_arr, v_sl_arr)
+    cr_arr = mechanistic_co2_rate(t_c, f_co2_res_arr, ph_is_res_arr, I_eff, tau_w_pa=np.where(np.isfinite(tau_w_arr), tau_w_arr, 5.0))
+    cr_log10_arr = np.where(np.isfinite(cr_arr), np.log10(np.maximum(cr_arr, 1e-4)), np.nan)
+
     cols = {
         "cl_hco3_molar": cl_hco3_molar,
         "larson_skold_idx": larson_skold_idx,
@@ -113,6 +179,15 @@ def _compute_f1_columns(df: pd.DataFrame) -> dict[str, pd.Series]:
         "p_wh_low_flag": p_wh_low_flag,
         "pco2_wh": pco2_wh,
         "pco2_res": pco2_res,
+        "ionic_strength": pd.Series(I_arr, index=df.index),
+        "f_co2_res": pd.Series(f_co2_res_arr, index=df.index),
+        "f_co2_wh": pd.Series(f_co2_wh_arr, index=df.index),
+        "ph_in_situ_res": pd.Series(ph_is_res_arr, index=df.index),
+        "si_caco3_res": pd.Series(si_res_arr, index=df.index),
+        "delta_si_caco3": pd.Series(si_wh_arr - si_res_arr, index=df.index),
+        "cr_mech_log10": pd.Series(cr_log10_arr, index=df.index),
+        "tau_w_liq": pd.Series(tau_w_arr, index=df.index),
+        "water_wetting": pd.Series(w_wet_arr, index=df.index),
     }
     return {k: s.replace([np.inf, -np.inf], np.nan).astype(float) for k, s in cols.items()}
 
