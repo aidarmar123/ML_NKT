@@ -188,12 +188,12 @@
             <span class="kpi-sub" id="kpiSourceBadge">Ожидание файла</span>
           </article>
           <article class="kpi-card kpi-danger">
-            <span class="kpi-label">Красная зона (высокий риск)</span>
+            <span class="kpi-label">Высокий риск</span>
             <strong class="kpi-value mono" id="kpiHigh">—</strong>
             <span class="kpi-sub" id="kpiHighShare">Нет данных</span>
           </article>
           <article class="kpi-card kpi-warn">
-            <span class="kpi-label">Жёлтая зона (внимание)</span>
+            <span class="kpi-label">Средний риск</span>
             <strong class="kpi-value mono" id="kpiMedium">—</strong>
             <span class="kpi-sub" id="kpiMediumSub">Нет данных</span>
           </article>
@@ -208,7 +208,7 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Краткая сводка по зонам</h2>
+                <h2>Распределение по уровню риска</h2>
                 <span class="card-sub">Распределение фонда по оценке ML_NKT</span>
               </div>
             </div>
@@ -222,17 +222,17 @@
               <div class="donut-legend">
                 <div class="legend-item">
                   <span class="dot dot-red"></span>
-                  <span class="legend-name">Красная зона</span>
+                  <span class="legend-name">Высокий риск</span>
                   <strong class="mono" id="legRedVal">—</strong>
                 </div>
                 <div class="legend-item">
                   <span class="dot dot-warn"></span>
-                  <span class="legend-name">Жёлтая зона</span>
+                  <span class="legend-name">Средний риск</span>
                   <strong class="mono" id="legYellowVal">—</strong>
                 </div>
                 <div class="legend-item">
                   <span class="dot dot-green"></span>
-                  <span class="legend-name">Зелёная зона</span>
+                  <span class="legend-name">Низкий риск</span>
                   <strong class="mono" id="legGreenVal">—</strong>
                 </div>
                 <div class="legend-item">
@@ -266,10 +266,10 @@
             <div class="toolbar-controls">
               <input type="text" class="input" id="searchInput" placeholder="Поиск: скважина или месторождение..." />
               <select class="select" id="zoneFilter">
-                <option value="all">Все зоны</option>
-                <option value="red">Красная зона</option>
-                <option value="yellow">Жёлтая зона</option>
-                <option value="green">Зелёная зона</option>
+                <option value="all">Все уровни риска</option>
+                <option value="red">Высокий риск</option>
+                <option value="yellow">Средний риск</option>
+                <option value="green">Низкий риск</option>
                 <option value="unknown">Нет данных</option>
               </select>
 
@@ -298,7 +298,7 @@
                   <th data-sort="rank" class="sortable">Приоритет <span class="sort-ind"></span></th>
                   <th data-sort="well" class="sortable">Скважина <span class="sort-ind"></span></th>
                   <th data-sort="risk" class="sortable">Риск, % <span class="sort-ind"></span></th>
-                  <th data-sort="zone" class="sortable">Зона / Статус <span class="sort-ind"></span></th>
+                  <th data-sort="zone" class="sortable">Уровень риска <span class="sort-ind"></span></th>
                   <th data-sort="rate" class="sortable">Скорость (ML), мм/год <span class="sort-ind"></span></th>
                   <th data-sort="field" class="sortable">Месторождение <span class="sort-ind"></span></th>
                   <th data-sort="depth" class="sortable">Глубина, м <span class="sort-ind"></span></th>
@@ -383,8 +383,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Динамика зон риска по расчётам</h2>
-                <span class="card-sub">Изменение красной и жёлтой зон (из БД SQLite)</span>
+                <h2>Динамика уровней риска по расчётам</h2>
+                <span class="card-sub">Изменение высокого и среднего риска (из БД SQLite)</span>
               </div>
               <span class="badge">Тренд</span>
             </div>
@@ -407,7 +407,7 @@
                     <th>Файл</th>
                     <th>Кто загрузил</th>
                     <th>Скважин</th>
-                    <th>Зоны (К/Ж/З)</th>
+                    <th>Риск (В/С/Н)</th>
                     <th>Время</th>
                   </tr>
                 </thead>

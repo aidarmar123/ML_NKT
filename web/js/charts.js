@@ -135,7 +135,7 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
     bindTooltip(rect, () => `
       <div class="tt-title">Риск ${b.from}% – ${b.to}%</div>
       <div class="tt-row"><span>Скважин:</span><strong>${b.count}</strong></div>
-      <div class="tt-row"><span>Красная / Жёлтая / Зелёная:</span><strong>${b.red} / ${b.yellow} / ${b.green}</strong></div>
+      <div class="tt-row"><span>Высокий / Средний / Низкий:</span><strong>${b.red} / ${b.yellow} / ${b.green}</strong></div>
     `);
     svg.appendChild(rect);
 
@@ -169,7 +169,7 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
 
   drawMarker(threshold, 'var(--yellow)', 'Порог');
   if (redThreshold !== null && redThreshold !== threshold) {
-    drawMarker(redThreshold, 'var(--red)', 'Красн.');
+    drawMarker(redThreshold, 'var(--red)', 'Высок.');
   }
 
   container.innerHTML = '';
@@ -562,7 +562,7 @@ export function renderShapChart(container, factors) {
 export function renderRunsTrendChart(container, runs) {
   if (!container) return;
   if (!runs || runs.length < 2) {
-    container.innerHTML = '<div class="empty-mini">Загрузите минимум 2 расчёта, чтобы увидеть динамику красной и жёлтой зон</div>';
+    container.innerHTML = '<div class="empty-mini">Загрузите минимум 2 расчёта, чтобы увидеть динамику высокого и среднего риска</div>';
     return;
   }
 
@@ -618,8 +618,8 @@ export function renderRunsTrendChart(container, runs) {
     });
   };
 
-  drawSeries(getCoords('yellow_count'), 'var(--yellow)', 'Жёлтая зона');
-  drawSeries(getCoords('red_count'), 'var(--red)', 'Красная зона');
+  drawSeries(getCoords('yellow_count'), 'var(--yellow)', 'Средний риск');
+  drawSeries(getCoords('red_count'), 'var(--red)', 'Высокий риск');
 
   ordered.forEach((r, i) => {
     if (ordered.length > 6 && i % 2 !== 0 && i !== ordered.length - 1) return;

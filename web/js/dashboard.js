@@ -204,9 +204,9 @@ function getRowMetrics(row) {
   const zone = p ? p.zone : 'unknown';
 
   const zoneMap = {
-    red: { label: 'Красная зона', pill: 'pill-red', riskClass: 'risk-red', fill: 'fill-red', order: 1 },
-    yellow: { label: 'Жёлтая зона', pill: 'pill-yellow', riskClass: 'risk-yellow', fill: 'fill-yellow', order: 2 },
-    green: { label: 'Зелёная зона', pill: 'pill-green', riskClass: 'risk-green', fill: 'fill-green', order: 3 },
+    red: { label: 'Высокий риск', pill: 'pill-red', riskClass: 'risk-red', fill: 'fill-red', order: 1 },
+    yellow: { label: 'Средний риск', pill: 'pill-yellow', riskClass: 'risk-yellow', fill: 'fill-yellow', order: 2 },
+    green: { label: 'Низкий риск', pill: 'pill-green', riskClass: 'risk-green', fill: 'fill-green', order: 3 },
     unknown: { label: 'Нет оценки', pill: 'pill-muted', riskClass: '', fill: '', order: 4 },
   };
   const z = zoneMap[zone] || zoneMap.unknown;
@@ -675,7 +675,7 @@ function renderFieldBars(containerId, limit) {
     const yellowPct = (item.yellow / item.total) * 100;
     const greenPct = (item.green / item.total) * 100;
     const probPct = Math.round(((item.red + item.yellow) / item.total) * 100);
-    const titleTip = `${item.field}: красная ${item.red}, жёлтая ${item.yellow}, зелёная ${item.green} (всего ${item.total})`;
+    const titleTip = `${item.field}: высокий риск ${item.red}, средний ${item.yellow}, низкий ${item.green} (всего ${item.total})`;
     return `
       <div class="bar-row bar-row-detailed" title="${escapeHtml(titleTip)}">
         <span class="bar-label">${escapeHtml(item.field)}</span>
@@ -855,7 +855,9 @@ export function renderTable() {
     const rankStr = m.rank !== null ? `#${m.rank}` : '—';
     const riskStr = m.riskPct !== null ? `${m.riskPct}%` : '—';
     const depthStr = row.depth !== null ? row.depth.toLocaleString('ru-RU') : '—';
-    const factorsStr = m.explanation || '—';
+    const factorsStr = (m.topFactors && m.topFactors.length)
+      ? m.topFactors.map(f => f.display_value ? `${f.feature}: ${f.display_value}` : f.feature).join('; ')
+      : (m.explanation || '—');
 
     let rateHtml = '—';
     if (m.isRatePredicted) {
@@ -953,7 +955,7 @@ export function openWellModal(rowIndex) {
           </div>
         </div>
         ${m.riskOverrideApplied
-          ? `<div class="rbi-override-note">P0 Safety Override: ${escapeHtml(m.overrideReason || 'критический физический порог — принудительный перевод в красную зону')}</div>`
+          ? `<div class="rbi-override-note">P0 Safety Override: ${escapeHtml(m.overrideReason || 'критический физический порог — принудительный перевод в высокий риск')}</div>`
           : ''}
         ${m.triggeredMechanisms.length
           ? `<div class="factor-chips">${m.triggeredMechanisms.map(tm => {
@@ -980,7 +982,7 @@ export function openWellModal(rowIndex) {
     <div class="detail-grid">
       <div class="detail-item"><span>Месторождение</span><strong>${escapeHtml(row.field)}</strong></div>
       <div class="detail-item">
-        <span>${m.hasPhysics ? 'Зона отказа (RBI)' : 'Статус / Зона'}</span>
+        <span>${m.hasPhysics ? 'Уровень риска (RBI)' : 'Уровень риска'}</span>
         <strong><span class="pill ${m.pillClass}">${m.statusLabel}</span>${m.riskOverrideApplied ? '<span class="p0-badge">P0</span>' : ''}</strong>
       </div>
       <div class="detail-item"><span>${m.hasPhysics ? 'Риск отказа (RBI / ML)' : 'Риск коррозии (ML)'}</span><strong class="mono ${m.riskClass}">${riskDetailStr}</strong></div>
@@ -1005,7 +1007,7 @@ export function exportFilteredCSV() {
   const rows = getFilteredSortedRows();
   if (!rows.length) return;
   const header = [
-    'Приоритет', 'Скважина', 'Риск (RBI), %', 'Риск (ML), %', 'Зона / Статус',
+    'Приоритет', 'Скважина', 'Риск (RBI), %', 'Риск (ML), %', 'Уровень риска',
     'CoF', 'P0 Override', 'Δlogit (физика)', 'Физические механизмы',
     'Прогноз скорости, мм/год', 'p10, мм/год', 'p90, мм/год',
     'Месторождение', 'Глубина, м', 'Факторы ML', 'Рекомендация',
@@ -1028,7 +1030,9 @@ export function exportFilteredCSV() {
       m.predP90 !== null ? m.predP90.toFixed(2) : '',
       row.field,
       row.depth ?? '',
-      m.explanation,
+      (m.topFactors && m.topFactors.length)
+        ? m.topFactors.map(f => f.display_value ? `${f.feature}: ${f.display_value}` : f.feature).join('; ')
+        : m.explanation,
       m.recommendation,
     ];
   });
