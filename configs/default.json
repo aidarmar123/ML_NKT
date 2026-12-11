@@ -1,5 +1,5 @@
 {
-  "version": "v4",
+  "version": "v5",
   "random_seed": 42,
   "cv_seeds": [42, 43, 44, 45, 46],
   "cv_splits": 5,
@@ -7,7 +7,8 @@
   "bootstrap_seed": 42,
   "data_dir": "data",
   "feature_sets": ["F0", "F1"],
-  "primary_threshold_mode": "oof_best_f1",
+  "primary_threshold_mode": "oof_mean_fold_f1",
+  "recall_floor": 0.78,
   "red_threshold_mode": "top_25",
   "budget_fractions": [0.15, 0.25, 0.35],
   "recall_targets": [0.75, 0.85, 0.90, 0.95],
@@ -63,6 +64,17 @@
       "reg_lambda": [5.0, 10.0]
     }
   },
+  "hgb_thermo": {
+    "f1_features": ["f_co2_res", "ph_in_situ_res", "delta_si_caco3", "cr_mech_log10"],
+    "grid": {
+      "max_iter": [200, 300],
+      "max_depth": [3, 4],
+      "max_leaf_nodes": [15],
+      "learning_rate": [0.03],
+      "min_samples_leaf": [15, 20],
+      "l2_regularization": [5.0, 10.0]
+    }
+  },
   "tabpfn": {
     "cv_n_estimators": 4,
     "final_n_estimators": 8,
@@ -76,6 +88,8 @@
     {"key": "ens_cb_xgb_tabpfn", "label": "SoftVoting: CatBoost + XGBoost + TabPFN v2 (35/20/45)", "weights": {"catboost": 0.35, "xgboost": 0.20, "tabpfn": 0.45}},
     {"key": "ens_cb_xgbthermo_tabpfn", "label": "SoftVoting: CatBoost + XGBoost(thermo+mono) + TabPFN v2 (35/20/45)", "weights": {"catboost": 0.35, "xgboost_thermo": 0.20, "tabpfn": 0.45}},
     {"key": "ens_4way", "label": "SoftVoting: CatBoost + RF + XGBoost + TabPFN v2 (30/20/15/35)", "weights": {"catboost": 0.30, "rf": 0.20, "xgboost": 0.15, "tabpfn": 0.35}},
-    {"key": "ens_4way_thermo", "label": "SoftVoting: CatBoost + RF + XGBoost(thermo+mono) + TabPFN v2 (30/20/15/35)", "weights": {"catboost": 0.30, "rf": 0.20, "xgboost_thermo": 0.15, "tabpfn": 0.35}}
+    {"key": "ens_4way_thermo", "label": "SoftVoting: CatBoost + RF + XGBoost(thermo+mono) + TabPFN v2 (30/20/15/35)", "weights": {"catboost": 0.30, "rf": 0.20, "xgboost_thermo": 0.15, "tabpfn": 0.35}},
+    {"key": "ens_4way_lr", "label": "SoftVoting: CatBoost + XGBoost(thermo+mono) + TabPFN v2 + LogReg(F1) (30/15/40/15)", "weights": {"catboost": 0.30, "xgboost_thermo": 0.15, "tabpfn": 0.40, "logreg": 0.15}},
+    {"key": "ens_5way_v5", "label": "SoftVoting v5: CatBoost + XGBoost(thermo) + HGB(thermo) + TabPFN v2 + LogReg(F1) (20/15/15/35/15)", "weights": {"catboost": 0.20, "xgboost_thermo": 0.15, "hgb_thermo": 0.15, "tabpfn": 0.35, "logreg": 0.15}}
   ]
 }

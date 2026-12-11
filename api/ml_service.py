@@ -1,4 +1,4 @@
-"""ML inference service: classification + regression-v2 + strict table validation."""
+"""ML inference service: v5 classification + regression + 4-level RBI physics + similar wells."""
 
 from __future__ import annotations
 
@@ -14,8 +14,18 @@ import joblib
 import numpy as np
 import pandas as pd
 from fastapi import HTTPException
-from sklearn.metrics import average_precision_score, r2_score
+from sklearn.metrics import (
+    average_precision_score,
+    confusion_matrix,
+    f1_score,
+    mean_absolute_error,
+    precision_score,
+    r2_score,
+    recall_score,
+    roc_auc_score,
+)
 
+from api.similarity import SIMILARITY_THRESHOLD, similar_well_index
 from scripts.prepare_classification import (
     CATEGORIES,
     FEATURES,
@@ -24,7 +34,8 @@ from scripts.prepare_classification import (
     WATER_FLOW,
     WELL,
 )
-from src.data import NUMERIC_FEATURES, prepare_feature_frame
+from src.data import CL, NUMERIC_FEATURES, PH, TEMP, prepare_feature_frame
+from src.physics import evaluate_physics_batch
 from src.predict import build_prediction_frame
 
 try:
@@ -45,10 +56,43 @@ DEFAULT_REG_MODEL_PATH = Path(
 ALLOWED_EXTENSIONS = (".csv", ".xlsx", ".xls")
 EMPTY_TOKENS = {"", "nan", "none", "null", "na", "n/a", "—", "-", "н/д"}
 
-RECOMMENDATIONS: dict[str, str] = {
-    "red": "Срочный осмотр НКТ / усиленное ингибирование",
-    "yellow": "Дополнительная диагностика и контроль",
-    "green": "Штатный режим эксплуатации",
+# 4-level priority / risk index (Gazpromneft-NTC section 7.2)
+PRIORITY_LEVELS: dict[str, dict[str, Any]] = {
+    "critical": {
+        "order": 4,
+        "label_ru": "Критический",
+        "priority_ru": "Первоочередная проверка (1-й приоритет)",
+        "interpretation": "Требуется первоочередное внимание",
+        "recommendation": "Первоочередной осмотр НКТ, проверка программы ингибирования и герметичности.",
+    },
+    "high": {
+        "order": 3,
+        "label_ru": "Высокий",
+        "priority_ru": "Внеочередная проверка (2-й приоритет)",
+        "interpretation": "Повышенный риск, необходима проверка",
+        "recommendation": "Необходима дополнительная диагностика НКТ и усиленный контроль ингибирования.",
+    },
+    "medium": {
+        "order": 2,
+        "label_ru": "Средний",
+        "priority_ru": "Плановое наблюдение (3-й приоритет)",
+        "interpretation": "Требуется наблюдение",
+        "recommendation": "Усиленный мониторинг параметров среды и плановая диагностика при очередном КРС.",
+    },
+    "low": {
+        "order": 1,
+        "label_ru": "Низкий",
+        "priority_ru": "Штатный контроль (4-й приоритет)",
+        "interpretation": "Относительно низкий прогнозируемый риск",
+        "recommendation": "Штатный режим эксплуатации и плановый контроль по регламенту.",
+    },
+}
+
+_RBI_TO_LEVEL: dict[str, str] = {
+    "critical": "critical",
+    "red": "high",
+    "yellow": "medium",
+    "green": "low",
 }
 
 FACTOR_RE = re.compile(r"^(.+?)\s*\(([+-]?\d+(?:\.\d+)?)\)$")
@@ -86,17 +130,38 @@ def _extract_cls_metrics(model_path: Path) -> dict[str, Any]:
 
     winner = data.get("winner") or {}
     model_label = winner.get("label") or winner.get("family") or ""
+    ops = winner.get("operating_points") or {}
+    crit_thr = _safe_float((ops.get("top_15") or {}).get("threshold"))
+    fold_summary = (data.get("level2") or {}).get("winner_fold_summary") or []
 
     # 1. Priority: closed Level 3 test metrics
-    l3_prob = (
-        (data.get("level3_test") or {})
-        .get("primary_train_only", {})
-        .get("prob_metrics", {})
-    )
+    l3_primary = (data.get("level3_test") or {}).get("primary_train_only") or {}
+    l3_prob = l3_primary.get("prob_metrics") or {}
+    l3_thr = l3_primary.get("threshold_metrics") or {}
     if l3_prob and _safe_float(l3_prob.get("ap")) is not None:
+        tp = int(l3_thr.get("tp", 0))
+        fp = int(l3_thr.get("fp", 0))
+        fn = int(l3_thr.get("fn", 0))
+        tn = int(l3_thr.get("tn", 0))
+        spec = _safe_float(l3_thr.get("specificity"))
+        if spec is None and (tn + fp) > 0:
+            spec = float(tn / (tn + fp))
+        npv = _safe_float(l3_thr.get("npv"))
+        if npv is None and (tn + fn) > 0:
+            npv = float(tn / (tn + fn))
         return {
             "pr_auc": _safe_float(l3_prob.get("ap")),
             "roc_auc": _safe_float(l3_prob.get("roc_auc")),
+            "brier": _safe_float(l3_prob.get("brier")),
+            "f1": _safe_float(l3_thr.get("f1")),
+            "recall": _safe_float(l3_thr.get("recall")),
+            "precision": _safe_float(l3_thr.get("precision")),
+            "specificity": spec,
+            "npv": npv,
+            "f2": _safe_float(l3_thr.get("f2")),
+            "confusion_matrix": {"tp": tp, "fp": fp, "fn": fn, "tn": tn},
+            "critical_threshold": crit_thr,
+            "fold_summary": fold_summary,
             "source": "test",
             "model_label": model_label,
         }
@@ -104,32 +169,33 @@ def _extract_cls_metrics(model_path: Path) -> dict[str, Any]:
     # 2. Fallback: Level 2 validation metrics for winner
     finalists = (data.get("level2") or {}).get("finalists") or {}
     winner_fin = None
-    if winner.get("family") in finalists:
-        winner_fin = finalists[winner["family"]]
-    else:
-        for fin in finalists.values():
-            if isinstance(fin, dict) and fin.get("label") == model_label:
-                winner_fin = fin
-                break
+    for fin in finalists.values():
+        if isinstance(fin, dict) and fin.get("label") == model_label:
+            winner_fin = fin
+            break
 
     if isinstance(winner_fin, dict):
         val_m = winner_fin.get("chosen_val") or winner_fin.get("cal_val") or winner_fin.get("raw_val") or {}
+        mode = winner.get("primary_threshold_mode", "oof_mean_fold_f1")
+        op_m = (winner_fin.get("operating_points") or {}).get(mode) or {}
         if _safe_float(val_m.get("ap")) is not None:
             return {
                 "pr_auc": _safe_float(val_m.get("ap")),
                 "roc_auc": _safe_float(val_m.get("roc_auc")),
+                "brier": _safe_float(val_m.get("brier")),
+                "f1": _safe_float(op_m.get("f1")),
+                "recall": _safe_float(op_m.get("recall")),
+                "precision": _safe_float(op_m.get("precision")),
+                "specificity": _safe_float(op_m.get("specificity")),
+                "npv": _safe_float(op_m.get("npv")),
+                "f2": _safe_float(op_m.get("f2")),
+                "critical_threshold": crit_thr,
+                "fold_summary": fold_summary,
                 "source": "validation",
                 "model_label": model_label,
             }
-        if _safe_float(winner_fin.get("cv_ap_mean")) is not None:
-            return {
-                "pr_auc": _safe_float(winner_fin.get("cv_ap_mean")),
-                "roc_auc": _safe_float(winner_fin.get("cv_roc_auc_mean")),
-                "source": "cv",
-                "model_label": model_label,
-            }
 
-    return {"model_label": model_label} if model_label else {}
+    return {"model_label": model_label, "critical_threshold": crit_thr} if model_label else {}
 
 
 def _extract_reg_metrics(model_path: Path) -> dict[str, Any]:
@@ -144,41 +210,38 @@ def _extract_reg_metrics(model_path: Path) -> dict[str, Any]:
     winner = data.get("winner") or {}
     model_label = winner.get("label") or winner.get("family") or ""
 
-    # 1. Priority: closed Level 3 test metrics
-    l3_m = (
-        (data.get("level3_test") or {})
-        .get("primary_train_only", {})
-        .get("metrics", {})
-    )
+    l3_m = ((data.get("level3_test") or {}).get("primary_train_only", {}).get("metrics", {}))
     if l3_m and _safe_float(l3_m.get("r2")) is not None:
         return {
             "r2": _safe_float(l3_m.get("r2")),
             "r2_log": _safe_float(l3_m.get("r2_log")),
             "mae": _safe_float(l3_m.get("mae")),
+            "medae": _safe_float(l3_m.get("medae")),
             "source": "test",
             "model_label": model_label,
         }
 
-    # 2. Fallback: Level 2 validation metrics for winner
     val_m = winner.get("val") or {}
     if _safe_float(val_m.get("r2")) is not None:
         return {
             "r2": _safe_float(val_m.get("r2")),
             "r2_log": _safe_float(val_m.get("r2_log")),
             "mae": _safe_float(val_m.get("mae")),
+            "medae": _safe_float(val_m.get("medae")),
             "source": "validation",
-            "model_label": model_label,
-        }
-    if _safe_float(winner.get("cv_r2_mean")) is not None:
-        return {
-            "r2": _safe_float(winner.get("cv_r2_mean")),
-            "r2_log": _safe_float(winner.get("cv_r2_log_mean")),
-            "mae": _safe_float(winner.get("cv_mae_mean")),
-            "source": "cv",
             "model_label": model_label,
         }
 
     return {"model_label": model_label} if model_label else {}
+
+
+def _get_critical_threshold(artifact: dict[str, Any] | None, red_threshold: float) -> float:
+    if artifact:
+        ops = artifact.get("operating_points") or {}
+        t15 = _safe_float((ops.get("top_15") or {}).get("threshold"))
+        if t15 is not None and t15 >= red_threshold:
+            return float(t15)
+    return float(min(0.95, max(red_threshold + 0.12, 0.52)))
 
 
 def load_model_artifacts(
@@ -223,9 +286,22 @@ def load_model_artifacts(
             model_state["reg_artifact"] = None
             model_state["reg_error"] = f"Ошибка загрузки регрессора: {exc}"
 
+    # Warm up similar-well reference database
+    try:
+        similar_well_index.load()
+    except Exception:  # noqa: BLE001
+        pass
+
 
 def get_health_info() -> dict[str, Any]:
     artifact = model_state["artifact"]
+    thr = float(artifact["threshold"]) if artifact else None
+    red_thr = (
+        float(artifact["red_threshold"])
+        if artifact and artifact.get("red_threshold") is not None
+        else thr
+    )
+    crit_thr = _get_critical_threshold(artifact, red_thr) if red_thr is not None else None
     return {
         "status": "ok",
         "model_loaded": model_state["loaded"],
@@ -234,12 +310,12 @@ def get_health_info() -> dict[str, Any]:
         "reg_model_loaded": model_state["reg_loaded"],
         "reg_model_path": model_state["reg_path"],
         "reg_error": model_state["reg_error"],
-        "threshold": float(artifact["threshold"]) if artifact else None,
-        "red_threshold": (
-            float(artifact["red_threshold"])
-            if artifact and artifact.get("red_threshold") is not None
-            else None
-        ),
+        "similarity_loaded": similar_well_index.loaded,
+        "similarity_reference_count": int(len(similar_well_index.Z_ref_)) if similar_well_index.loaded else 0,
+        "similarity_threshold": SIMILARITY_THRESHOLD,
+        "threshold": thr,
+        "red_threshold": red_thr,
+        "critical_threshold": crit_thr,
         "model_metrics": {
             "classification": model_state.get("cls_metrics") or {},
             "regression": model_state.get("reg_metrics") or {},
@@ -322,14 +398,14 @@ def read_uploaded_table(filename: str, content: bytes) -> pd.DataFrame:
 
 def preprocess_raw_dataframe(
     df_raw: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, pd.DataFrame | None, list[str]]:
+) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, pd.DataFrame | None, list[str], pd.DataFrame]:
     errors: list[str] = []
     warnings: list[str] = []
 
     if df_raw is None or df_raw.empty:
         raise ValueError("Таблица не содержит строк с данными.")
 
-    df = df_raw.copy()
+    df = df_raw.copy().reset_index(drop=True)
     df.columns = [str(c).strip() for c in df.columns]
 
     dup_cols = df.columns[df.columns.duplicated()].unique().tolist()
@@ -434,6 +510,11 @@ def preprocess_raw_dataframe(
         if "Глубина скважины, м" in df.columns
         else np.nan
     )
+    meta["wall_mm"] = (
+        to_float_series(df["Толщина стенки НКТ, мм"])
+        if "Толщина стенки НКТ, мм" in df.columns
+        else np.nan
+    )
     meta["rate"] = (
         to_float_series(df["Зафиксированная скорость коррозии, мм/год"])
         if "Зафиксированная скорость коррозии, мм/год" in df.columns
@@ -444,7 +525,21 @@ def preprocess_raw_dataframe(
         if "Факты выявления коррозии НКТ на скважине" in df.columns
         else np.nan
     )
-    return X_cls, wells, meta, X_reg, warnings
+    return X_cls, wells, meta, X_reg, warnings, df
+
+
+def _combine_priority_level(prob: float, rbi_zone: str | None, t_med: float, t_hi: float, t_crit: float) -> tuple[str, bool]:
+    """Combine ML calibrated probability thresholds (top_15 / top_25 / oof_f1) with RBI fail-safe zone."""
+    ml_lvl = (
+        "critical" if prob >= t_crit
+        else "high" if prob >= t_hi
+        else "medium" if prob >= t_med
+        else "low"
+    )
+    rbi_lvl = _RBI_TO_LEVEL.get(str(rbi_zone or "").lower(), "low")
+    if PRIORITY_LEVELS[rbi_lvl]["order"] > PRIORITY_LEVELS[ml_lvl]["order"]:
+        return rbi_lvl, True
+    return ml_lvl, False
 
 
 def run_inference(
@@ -453,6 +548,7 @@ def run_inference(
     meta: pd.DataFrame,
     X_reg: pd.DataFrame | None = None,
     warnings: list[str] | None = None,
+    df_raw: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     if not model_state["loaded"] or model_state["artifact"] is None:
         raise HTTPException(
@@ -470,6 +566,7 @@ def run_inference(
         if artifact.get("red_threshold") is not None
         else threshold
     )
+    critical_threshold = _get_critical_threshold(artifact, red_threshold)
 
     pred_df = build_prediction_frame(
         X=X_cls,
@@ -496,11 +593,33 @@ def run_inference(
             reg_df = None
             warn_list.append(f"Не удалось рассчитать скорость коррозии (регрессия): {exc}")
 
+    # Deterministic physical RBI layer (src/physics.py)
+    phys_list = None
+    try:
+        raw_for_phys = df_raw if df_raw is not None else X_cls
+        pred_rates = reg_df["pred_rate_mm_yr"] if (reg_df is not None and "pred_rate_mm_yr" in reg_df.columns) else None
+        pred_p90s = reg_df["pred_p90_mm_yr"] if (reg_df is not None and "pred_p90_mm_yr" in reg_df.columns) else None
+        phys_list = evaluate_physics_batch(
+            df_raw=raw_for_phys,
+            probs=pred_df["prob_corrosion"],
+            yellow_threshold=threshold,
+            red_threshold=red_threshold,
+            pred_rates=pred_rates,
+            pred_p90s=pred_p90s,
+        )
+    except Exception as exc:  # noqa: BLE001
+        phys_list = None
+        warn_list.append(f"Физический RBI-слой пропущен: {exc}")
+
+    # Vectorized similar-wells lookup against reference DB (N=1059)
+    sim_list = similar_well_index.query_batch(X_cls, wells, top_k=5, threshold=SIMILARITY_THRESHOLD)
+
     records: list[dict[str, Any]] = []
     for idx, row in pred_df.iterrows():
-        zone = str(row["risk_zone"])
+        prob_ml = float(row["prob_corrosion"])
         explanation = str(row["top_features_explanation"])
         m_depth = meta.at[idx, "depth"]
+        m_wall = meta.at[idx, "wall_mm"]
         m_rate = meta.at[idx, "rate"]
         m_fact = meta.at[idx, "fact_corrosion"]
 
@@ -516,17 +635,80 @@ def run_inference(
             pred_regime = str(reg_df.at[idx, "prediction_regime"])
             rate_expl = str(reg_df.at[idx, "explanation"])
 
+        rbi_zone = None
+        rbi_adjusted_pof = prob_ml
+        rbi_cof_level = None
+        rbi_status = "minimal_cls_only"
+        rbi_override = False
+        rbi_override_reason = None
+        rbi_mechanisms: list[dict[str, Any]] = []
+        rbi_warnings: list[str] = []
+        rbi_rec = ""
+        t_wh_ramey = None
+
+        if phys_list is not None:
+            pa = phys_list[idx]
+            rbi_zone = str(pa.failure_risk_zone)
+            rbi_adjusted_pof = float(pa.adjusted_pof_score)
+            rbi_cof_level = str(pa.cof_level)
+            rbi_status = str(pa.physics_status)
+            rbi_override = bool(pa.risk_override_applied)
+            rbi_override_reason = pa.override_reason or None
+            rbi_rec = str(pa.engineering_recommendation or "")
+            t_wh_ramey = _safe_float(pa.metrics.get("t_wh_ramey_c"))
+            rbi_mechanisms = [m.to_dict() for m in pa.triggered_mechanisms]
+            rbi_warnings = list(pa.data_quality_warnings)
+
+        priority_level, elevated_by_rbi = _combine_priority_level(
+            prob_ml, rbi_zone, threshold, red_threshold, critical_threshold
+        )
+        lvl_meta = PRIORITY_LEVELS[priority_level]
+        final_rec = rbi_rec if rbi_rec else lvl_meta["recommendation"]
+
+        # GOST 633-80 / 31446-2017 (12.5% wall thickness tolerance / early-inspection indicator)
+        wall_val = None if pd.isna(m_wall) else float(m_wall)
+        gost_125_loss_mm = round(0.125 * wall_val, 3) if wall_val and wall_val > 0 else None
+        gost_125_days = (
+            int(round(0.125 * wall_val / pred_rate * 365.0))
+            if (wall_val and wall_val > 0 and pred_rate and pred_rate > 0)
+            else None
+        )
+
+        # Physical telemetry for charts & well card
+        temp_res = _safe_float(X_cls.at[idx, TEMP])
+        water_cut = _safe_float(X_cls.at[idx, WATER_CUT])
+        cl_val = _safe_float(X_cls.at[idx, CL])
+        ph_val = _safe_float(X_cls.at[idx, PH])
+
+        # Composite continuous priority index in [0, 100] (monotonic with level + RBI-adjusted score)
+        base_score = 0.7 * prob_ml + 0.3 * rbi_adjusted_pof
+        risk_index_score = round(min(100.0, max(0.0, base_score * 100.0)), 1)
+
         records.append(
             {
                 "row_index": int(row["row_index"]),
                 WELL: str(row[WELL]),
-                "prob_corrosion": float(row["prob_corrosion"]),
+                "prob_corrosion": prob_ml,
+                "adjusted_pof_score": round(rbi_adjusted_pof, 4),
+                "risk_index_score": risk_index_score,
                 "pred_label": int(row["pred_label"]),
                 "threshold": threshold,
                 "red_threshold": red_threshold,
-                "risk_rank": int(row["risk_rank"]),
-                "risk_zone": zone,
-                "recommendation": RECOMMENDATIONS.get(zone, "Требуется оценка специалиста"),
+                "critical_threshold": critical_threshold,
+                "risk_rank": int(row["risk_rank"]),  # recomputed below by 4-level composite priority
+                "risk_zone": priority_level,
+                "risk_level_ru": lvl_meta["label_ru"],
+                "priority_label_ru": lvl_meta["priority_ru"],
+                "risk_interpretation": lvl_meta["interpretation"],
+                "elevated_by_rbi": elevated_by_rbi,
+                "rbi_zone": rbi_zone,
+                "cof_level": rbi_cof_level,
+                "physics_status": rbi_status,
+                "risk_override_applied": rbi_override,
+                "override_reason": rbi_override_reason,
+                "triggered_mechanisms": rbi_mechanisms,
+                "data_quality_warnings": rbi_warnings,
+                "recommendation": final_rec,
                 "top_features_explanation": explanation,
                 "top_factors": parse_top_factors(explanation),
                 "pred_rate_mm_yr": pred_rate,
@@ -534,26 +716,67 @@ def run_inference(
                 "pred_p90_mm_yr": pred_p90,
                 "prediction_regime": pred_regime,
                 "rate_explanation": rate_expl,
+                "wall_thickness_mm": wall_val,
+                "gost_125_loss_mm": gost_125_loss_mm,
+                "gost_125_days": gost_125_days,
+                "temp_res_c": temp_res,
+                "temp_wh_ramey_c": t_wh_ramey,
+                "water_cut": water_cut,
+                "cl_mg_l": cl_val,
+                "ph": ph_val,
                 "field": str(meta.at[idx, "field"]) or "—",
                 "depth": None if pd.isna(m_depth) else float(m_depth),
                 "rate": None if pd.isna(m_rate) else float(m_rate),
                 "fact_corrosion": None if pd.isna(m_fact) else int(m_fact),
+                "similar_wells": sim_list[idx],
             }
         )
 
-    # Compute live PR_AUC and R2 on the uploaded table if ground-truth columns are present
-    live_pr_auc: float | None = None
-    live_cls_n = 0
+    # Deterministic 1-based priority ranking by (4-level order desc, adjusted_pof desc, prob_corrosion desc)
+    ranked_indices = sorted(
+        range(len(records)),
+        key=lambda i: (
+            -PRIORITY_LEVELS[records[i]["risk_zone"]]["order"],
+            -records[i]["adjusted_pof_score"],
+            -records[i]["prob_corrosion"],
+            records[i]["row_index"],
+        ),
+    )
+    for rank_pos, rec_idx in enumerate(ranked_indices, start=1):
+        records[rec_idx]["risk_rank"] = rank_pos
+
+    # Compute live classification & regression metrics if ground-truth columns are present
+    live_cls: dict[str, Any] = {"n_cls": 0}
     y_fact = meta["fact_corrosion"]
     cls_mask = y_fact.notna() & y_fact.isin([0, 1])
     if int(cls_mask.sum()) >= 2:
         y_true_cls = y_fact[cls_mask].astype(int).to_numpy()
-        if len(np.unique(y_true_cls)) == 2:
-            y_prob_cls = pred_df.loc[cls_mask, "prob_corrosion"].astype(float).to_numpy()
-            live_pr_auc = _safe_float(average_precision_score(y_true_cls, y_prob_cls))
-            live_cls_n = int(cls_mask.sum())
+        y_prob_cls = pred_df.loc[cls_mask, "prob_corrosion"].astype(float).to_numpy()
+        y_pred_cls = (y_prob_cls >= threshold).astype(int)
+        tn, fp, fn, tp = confusion_matrix(y_true_cls, y_pred_cls, labels=[0, 1]).ravel()
+        prec = float(precision_score(y_true_cls, y_pred_cls, zero_division=0))
+        rec = float(recall_score(y_true_cls, y_pred_cls, zero_division=0))
+        f1 = float(f1_score(y_true_cls, y_pred_cls, zero_division=0))
+        f2 = float((5.0 * prec * rec) / (4.0 * prec + rec)) if (prec + rec) > 0 else 0.0
+        spec = float(tn / (tn + fp)) if (tn + fp) > 0 else None
+        npv = float(tn / (tn + fn)) if (tn + fn) > 0 else None
+        has_two = len(np.unique(y_true_cls)) == 2
+        live_cls = {
+            "n_cls": int(cls_mask.sum()),
+            "n_pos": int(y_true_cls.sum()),
+            "pr_auc": _safe_float(average_precision_score(y_true_cls, y_prob_cls)) if has_two else None,
+            "roc_auc": _safe_float(roc_auc_score(y_true_cls, y_prob_cls)) if has_two else None,
+            "f1": _safe_float(f1),
+            "recall": _safe_float(rec),
+            "precision": _safe_float(prec),
+            "specificity": _safe_float(spec) if spec is not None else None,
+            "npv": _safe_float(npv) if npv is not None else None,
+            "f2": _safe_float(f2),
+            "confusion_matrix": {"tp": int(tp), "fp": int(fp), "fn": int(fn), "tn": int(tn)},
+        }
 
     live_r2: float | None = None
+    live_mae: float | None = None
     live_reg_n = 0
     if reg_df is not None:
         y_rate = meta["rate"]
@@ -562,15 +785,19 @@ def run_inference(
             y_true_reg = y_rate[reg_mask].astype(float).to_numpy()
             y_pred_reg = reg_df.loc[reg_mask, "pred_rate_mm_yr"].astype(float).to_numpy()
             live_r2 = _safe_float(r2_score(y_true_reg, y_pred_reg))
+            live_mae = _safe_float(mean_absolute_error(y_true_reg, y_pred_reg))
             live_reg_n = int(reg_mask.sum())
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     return {
         "model_loaded": True,
         "reg_model_loaded": reg_df is not None,
+        "physics_loaded": phys_list is not None,
+        "similarity_loaded": similar_well_index.loaded,
         "count": len(records),
         "threshold": threshold,
         "red_threshold": red_threshold,
+        "critical_threshold": critical_threshold,
         "elapsed_ms": elapsed_ms,
         "warnings": warn_list,
         "model_metrics": {
@@ -578,9 +805,9 @@ def run_inference(
             "regression": model_state.get("reg_metrics") or {},
         },
         "live_metrics": {
-            "pr_auc": live_pr_auc,
-            "n_cls": live_cls_n,
+            **live_cls,
             "r2": live_r2,
+            "mae": live_mae,
             "n_reg": live_reg_n,
         },
         "predictions": records,

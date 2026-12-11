@@ -75,6 +75,8 @@ def compute_threshold_metrics(
     prec = float(precision_score(y, y_pred, zero_division=0))
     rec = float(recall_score(y, y_pred, zero_division=0))
     f2 = float((5.0 * prec * rec) / (4.0 * prec + rec)) if (prec + rec) > 0 else 0.0
+    spec = float(tn / (tn + fp)) if (tn + fp) > 0 else 0.0
+    npv = float(tn / (tn + fn)) if (tn + fn) > 0 else 0.0
     return {
         "threshold": float(threshold),
         "tp": int(tp),
@@ -85,6 +87,8 @@ def compute_threshold_metrics(
         "predicted_rate": float((tp + fp) / len(y)) if len(y) else 0.0,
         "precision": prec,
         "recall": rec,
+        "specificity": spec,
+        "npv": npv,
         "f1": float(f1_score(y, y_pred, zero_division=0)),
         "f2": f2,
     }
@@ -140,12 +144,104 @@ def select_oof_best_f1_threshold(
     return best_t
 
 
+def select_mean_fold_f1_threshold(
+    y_true: np.ndarray | pd.Series,
+    groups: pd.Series,
+    oof_stack: np.ndarray,
+    cv_seeds: tuple[int, ...] = (42, 43, 44, 45, 46),
+    n_splits: int = 5,
+    recall_floor: float = 0.78,
+) -> float:
+    """Select threshold maximizing mean F1 across all repeated StratifiedGroupKFold folds (anti-spike)."""
+    y = np.asarray(y_true, dtype=int)
+    stack = np.asarray(oof_stack, dtype=float)
+    if stack.ndim == 1:
+        stack = stack[None, :]
+    seeds = cv_seeds[: stack.shape[0]]
+
+    fold_indices: list[tuple[int, np.ndarray]] = []
+    for r_idx, seed in enumerate(seeds):
+        sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=int(seed))
+        for _, va_idx in sgkf.split(np.zeros((len(y), 1)), y, groups):
+            fold_indices.append((r_idx, va_idx))
+
+    grid = np.linspace(0.14, 0.50, 73)
+    best_t = 0.26
+    best_key = (-1.0, -1.0, 0.0)
+    fallback_t = 0.26
+    fallback_key = (-1.0, -1.0, 0.0)
+    for t in grid:
+        f1s, recs, precs = [], [], []
+        for r_idx, va_idx in fold_indices:
+            m = compute_threshold_metrics(y[va_idx], stack[r_idx, va_idx], float(t))
+            f1s.append(m["f1"])
+            recs.append(m["recall"])
+            precs.append(m["precision"])
+        mf1 = float(np.mean(f1s))
+        mrec = float(np.mean(recs))
+        mprec = float(np.mean(precs))
+        key = (round(mf1, 12), round(mprec, 12), -float(t))
+        if key > fallback_key:
+            fallback_key = key
+            fallback_t = float(t)
+        if mrec + 1e-12 >= recall_floor and key > best_key:
+            best_key = key
+            best_t = float(t)
+    return best_t if best_key[0] >= 0.0 else fallback_t
+
+
+def compute_fold_summary(
+    y_true: np.ndarray | pd.Series,
+    groups: pd.Series,
+    oof_probs: np.ndarray,
+    threshold: float,
+    seed: int = 42,
+    n_splits: int = 5,
+) -> list[dict[str, Any]]:
+    """Compute per-fold StratifiedGroupKFold metrics (F1, Recall, Precision, Specificity, NPV, F2, AP)."""
+    y = np.asarray(y_true, dtype=int)
+    p = np.asarray(oof_probs, dtype=float)
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=int(seed))
+    rows: list[dict[str, Any]] = []
+    for f_idx, (_, va_idx) in enumerate(sgkf.split(np.zeros((len(y), 1)), y, groups), start=1):
+        pm = compute_prob_metrics(y[va_idx], p[va_idx])
+        tm = compute_threshold_metrics(y[va_idx], p[va_idx], float(threshold))
+        rows.append(
+            {
+                "fold": f"Fold {f_idx}",
+                "n_wells": int(groups.iloc[va_idx].nunique()),
+                "n_rows": pm["n_rows"],
+                "n_pos": pm["n_pos"],
+                **tm,
+                "ap": pm["ap"],
+                "roc_auc": pm["roc_auc"],
+                "brier": pm["brier"],
+            }
+        )
+    pm_all = compute_prob_metrics(y, p)
+    tm_all = compute_threshold_metrics(y, p, float(threshold))
+    rows.append(
+        {
+            "fold": "OOF Итого",
+            "n_wells": int(groups.nunique()),
+            "n_rows": pm_all["n_rows"],
+            "n_pos": pm_all["n_pos"],
+            **tm_all,
+            "ap": pm_all["ap"],
+            "roc_auc": pm_all["roc_auc"],
+            "brier": pm_all["brier"],
+        }
+    )
+    return rows
+
+
 def select_operating_points(
     y_true: np.ndarray | pd.Series,
     probs: np.ndarray,
     budget_fractions: tuple[float, ...] = (0.15, 0.25, 0.35),
     recall_targets: tuple[float, ...] = (0.75, 0.85, 0.90, 0.95),
     oof_f1_threshold: float | None = None,
+    oof_mean_fold_f1_threshold: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Select operating thresholds on validation + evaluate train-OOF F1 threshold without leakage."""
     y = np.asarray(y_true, dtype=int)
@@ -183,6 +279,8 @@ def select_operating_points(
     points["best_f1"] = max(all_m, key=lambda m: (round(m["f1"], 12), -m["threshold"]))
     if oof_f1_threshold is not None:
         points["oof_best_f1"] = compute_threshold_metrics(y, p, float(oof_f1_threshold))
+    if oof_mean_fold_f1_threshold is not None:
+        points["oof_mean_fold_f1"] = compute_threshold_metrics(y, p, float(oof_mean_fold_f1_threshold))
     return points
 
 

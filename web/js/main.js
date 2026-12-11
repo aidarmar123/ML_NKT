@@ -12,6 +12,7 @@ import {
 } from './auth.js';
 import {
   checkServerHealth,
+  exportEngineerReport,
   exportFilteredCSV,
   initFieldAutocomplete,
   selectFieldFilter,
@@ -29,7 +30,8 @@ const $ = id => document.getElementById(id);
 
 const PAGE_TITLES = {
   overview: 'Обзор и реестр скважин',
-  analytics: 'Подробная статистика по фонду',
+  top20: 'ТОП-20 критичных скважин',
+  analytics: 'Аналитика и метрики модели',
   users: 'Управление пользователями',
 };
 
@@ -209,12 +211,19 @@ $('tableBody').addEventListener('click', e => {
   if (tr) openWellModal(tr.dataset.rowIndex);
 });
 
+$('top20Body')?.addEventListener('click', e => {
+  const tr = e.target.closest('tr[data-row-index]');
+  if (tr) openWellModal(tr.dataset.rowIndex);
+});
+
 $('modalClose').addEventListener('click', () => $('wellModal').classList.remove('open'));
 $('wellModal').addEventListener('click', e => {
   if (e.target.id === 'wellModal') $('wellModal').classList.remove('open');
 });
 
 $('exportBtn').addEventListener('click', exportFilteredCSV);
+$('reportBtn')?.addEventListener('click', exportEngineerReport);
+$('top20ReportBtn')?.addEventListener('click', exportEngineerReport);
 
 initUsersAdminHandlers();
 

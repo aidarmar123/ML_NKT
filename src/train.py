@@ -40,6 +40,7 @@ from src.data import (
 )
 from src.evaluate import (
     cluster_bootstrap_ci,
+    compute_fold_summary,
     compute_prob_metrics,
     compute_risk_zone_summary,
     compute_segment_report,
@@ -50,6 +51,7 @@ from src.evaluate import (
     run_logo_audit,
     run_repeated_group_cv,
     run_rounding_audit,
+    select_mean_fold_f1_threshold,
     select_oof_best_f1_threshold,
     select_operating_points,
 )
@@ -479,6 +481,32 @@ def _run_level1_selection(
         for idx, rec in enumerate(xt_res):
             cv_rows.append(_cv_row_summary(rec, "f1_thermo_best" if idx == 0 else "f1_thermo_grid"))
 
+    if config.get("hgb_thermo"):
+        hg_cfg = config["hgb_thermo"]
+        hg_feats = tuple(hg_cfg.get("f1_features", ["f_co2_res", "ph_in_situ_res", "delta_si_caco3", "cr_mech_log10"]))
+        hg_grid = _grid_dicts(hg_cfg["grid"])
+        print(
+            f"[Level 1] Running F1_thermo 5x5 CV grid for hgb_thermo ({len(hg_grid)} configs)...",
+            flush=True,
+        )
+        hg_res = Parallel(n_jobs=n_jobs)(
+            delayed(_evaluate_candidate)(
+                "hgb", "F1_thermo", hg_feats, p,
+                X_train, y_train, groups_train, meta_train, cv_seeds, n_splits, seed, False,
+            )
+            for p in hg_grid
+        )
+        hg_res.sort(key=lambda r: (-r["cv_ap_mean"], r["cv_brier_mean"]))
+        hg_top = hg_res[0]
+        hg_top["logo"] = run_logo_audit(
+            lambda p=hg_top["params"], f=hg_feats: build_model_from_spec("hgb", p, f, seed),
+            X_train, y_train, groups_train, meta_train,
+        )
+        finalists_level1["hgb_thermo"] = hg_top
+        extra_families.append("hgb_thermo")
+        for idx, rec in enumerate(hg_res):
+            cv_rows.append(_cv_row_summary(rec, "f1_hgb_best" if idx == 0 else "f1_hgb_grid"))
+
     if config.get("tabpfn"):
         tp_cfg = config["tabpfn"]
         tp_cv_params = {
@@ -830,20 +858,34 @@ def _render_report(metrics: dict[str, Any], out_path: Path) -> None:
     w("![PR и калибровка на validation](plots/calibration_pr_val.png)\n")
 
     w("### 2.1. Рабочие точки победителя на `validation.csv`\n")
-    w("| Режим | Порог `t` | K / Предсказано `1` | TP | FP | Precision | Recall | F1 / Lift |")
-    w("|---|---:|---:|---:|---:|---:|---:|---:|")
+    w("| Режим | Порог `t` | K / Предсказано `1` | TP | FP | Precision | Recall | Specificity | NPV | F1 / Lift |")
+    w("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for mode, pt in metrics["winner"]["operating_points"].items():
         if mode.startswith("top_"):
             w(
                 f"| `{mode}` | {_fmt(pt['threshold'], 4)} | {pt['k']} ({pt['frac']*100:.0f}%) | "
-                f"{pt['tp']} | {pt['fp']} | {_fmt(pt['precision'])} | {_fmt(pt['recall'])} | Lift={_fmt(pt.get('lift'), 2)} |"
+                f"{pt['tp']} | {pt['fp']} | {_fmt(pt['precision'])} | {_fmt(pt['recall'])} | — | — | Lift={_fmt(pt.get('lift'), 2)} |"
             )
         else:
             w(
                 f"| `{mode}` | {_fmt(pt['threshold'], 4)} | {pt['predicted_pos']} ({pt['predicted_rate']*100:.1f}%) | "
-                f"{pt['tp']} | {pt['fp']} | {_fmt(pt['precision'])} | {_fmt(pt['recall'])} | F1={_fmt(pt['f1'])} / F2={_fmt(pt.get('f2'))} |"
+                f"{pt['tp']} | {pt['fp']} | {_fmt(pt['precision'])} | {_fmt(pt['recall'])} | "
+                f"{_fmt(pt.get('specificity'))} | {_fmt(pt.get('npv'))} | F1={_fmt(pt['f1'])} / F2={_fmt(pt.get('f2'))} |"
             )
     w("")
+
+    if metrics["level2"].get("winner_fold_summary"):
+        w("### 2.1b. Пофолдовые метрики победителя (`StratifiedGroupKFold`, 5 фолдов, `train.csv`)\n")
+        w("| Фолд | Скважин | Строк | `y=1` | TP | FP | FN | TN | F1 | Recall | Precision | Specificity | NPV | F2 | PR-AUC |")
+        w("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for fr in metrics["level2"]["winner_fold_summary"]:
+            w(
+                f"| {fr['fold']} | {fr['n_wells']} | {fr['n_rows']} | {fr['n_pos']} | "
+                f"{fr['tp']} | {fr['fp']} | {fr['fn']} | {fr['tn']} | "
+                f"{_fmt(fr['f1'])} | {_fmt(fr['recall'])} | {_fmt(fr['precision'])} | "
+                f"{_fmt(fr.get('specificity'))} | {_fmt(fr.get('npv'))} | {_fmt(fr.get('f2'))} | {_fmt(fr.get('ap'))} |"
+            )
+        w("")
 
     if metrics["level2"].get("winner_risk_zones"):
         w("### 2.2. Светофор зон риска на `validation.csv`\n")
@@ -911,24 +953,26 @@ def _render_report(metrics: dict[str, Any], out_path: Path) -> None:
         w(
             f"  - **На рабочем пороге (`{metrics['winner']['primary_threshold_mode']}`, `t = {p_main['threshold']:.4f}`):** "
             f"TP={tm['tp']}, FP={tm['fp']}, FN={tm['fn']}, TN={tm['tn']}, "
-            f"Precision=`{_fmt(tm['precision'])}`, Recall=`{_fmt(tm['recall'])}`, F1=`{_fmt(tm['f1'])}`\n"
+            f"Precision=`{_fmt(tm['precision'])}`, Recall=`{_fmt(tm['recall'])}`, F1=`{_fmt(tm['f1'])}`, "
+            f"Specificity=`{_fmt(tm.get('specificity'))}`, NPV=`{_fmt(tm.get('npv'))}`, F2=`{_fmt(tm.get('f2'))}`\n"
             f"  - **Бюджет инспекций Top-25% (K={tk25['k']}):** "
             f"Recall@Top-25%=`{_fmt(tk25['recall'])}`, Precision@Top-25%=`{_fmt(tk25['precision'])}`, Lift@Top-25%=`{_fmt(tk25['lift'], 2)}`\n"
         )
 
         w("### 5.1. Таблица рабочих режимов на `test.csv`\n")
-        w("| Режим | Порог / K | TP | FP | FN | Precision | Recall | F1 / Lift |")
-        w("|---|---|---:|---:|---:|---:|---:|---:|")
+        w("| Режим | Порог / K | TP | FP | FN | Precision | Recall | Specificity | NPV | F1 / Lift |")
+        w("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         n_pos_test = int(p_main["prob_metrics"]["n_pos"])
         for mode, tk in p_main["topk"].items():
             w(
                 f"| `{mode}` | K={tk['k']} ({tk['frac']*100:.0f}%) | {tk['tp']} | {tk['fp']} | {n_pos_test - tk['tp']} | "
-                f"{_fmt(tk['precision'])} | {_fmt(tk['recall'])} | Lift={_fmt(tk['lift'], 2)} |"
+                f"{_fmt(tk['precision'])} | {_fmt(tk['recall'])} | — | — | Lift={_fmt(tk['lift'], 2)} |"
             )
         for mode, m_op in p_main["operating_points_test"].items():
             w(
                 f"| `{mode}` | t={m_op['threshold']:.4f} | {m_op['tp']} | {m_op['fp']} | {m_op['fn']} | "
-                f"{_fmt(m_op['precision'])} | {_fmt(m_op['recall'])} | F1={_fmt(m_op['f1'])} / F2={_fmt(m_op.get('f2'))} |"
+                f"{_fmt(m_op['precision'])} | {_fmt(m_op['recall'])} | {_fmt(m_op.get('specificity'))} | "
+                f"{_fmt(m_op.get('npv'))} | F1={_fmt(m_op['f1'])} / F2={_fmt(m_op.get('f2'))} |"
             )
         w("")
 
@@ -1017,8 +1061,29 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
     print("[Level 2] Fitting frozen base finalists on full train.csv and evaluating on validation.csv...", flush=True)
     fitted_finalists: dict[str, Any] = {}
     oof_finalists_cal_or_raw: dict[str, np.ndarray] = {}
+    oof_stack_cal_or_raw: dict[str, np.ndarray] = {}
     val_probs_finalists: dict[str, np.ndarray] = {}
     level2_finalists: dict[str, dict[str, Any]] = {}
+    cv_seeds_tuple = tuple(int(s) for s in config["cv_seeds"])
+    n_splits_cfg = int(config["cv_splits"])
+    recall_floor_cfg = float(config.get("recall_floor", 0.78))
+
+    def _apply_cal_stack(stack: np.ndarray, cal_model: PlattCalibratedModel, enabled: bool) -> np.ndarray:
+        arr = np.asarray(stack, dtype=float)
+        if enabled and cal_model.calibrator is not None:
+            return np.vstack(
+                [
+                    np.clip(
+                        cal_model.calibrator.predict_proba(
+                            np.log(np.clip(arr[r], 1e-6, 1.0 - 1e-6) / (1.0 - np.clip(arr[r], 1e-6, 1.0 - 1e-6))).reshape(-1, 1)
+                        )[:, 1],
+                        0.0,
+                        1.0,
+                    )
+                    for r in range(arr.shape[0])
+                ]
+            )
+        return arr
 
     base_order = ["logreg", "ebm", "catboost", *level1.get("extra_families", [])]
     for family in base_order:
@@ -1039,18 +1104,19 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         chosen_m = m_cal if use_cal else m_raw
 
         # Compute leak-free OOF probabilities on the exact same probability scale as chosen_est
-        if use_cal and cal_est.calibrator is not None:
-            oof_scaled = np.clip(
-                cal_est.calibrator.predict_proba(
-                    np.log(np.clip(rec["oof_probs"], 1e-6, 1.0 - 1e-6) / (1.0 - np.clip(rec["oof_probs"], 1e-6, 1.0 - 1e-6))).reshape(-1, 1)
-                )[:, 1],
-                0.0,
-                1.0,
-            )
-        else:
-            oof_scaled = np.asarray(rec["oof_probs"], dtype=float)
+        oof_stack_scaled = _apply_cal_stack(rec["oof_stack"], cal_est, use_cal)
+        oof_scaled = oof_stack_scaled.mean(axis=0)
         oof_finalists_cal_or_raw[family] = oof_scaled
+        oof_stack_cal_or_raw[family] = oof_stack_scaled
         t_oof_f1 = select_oof_best_f1_threshold(y_train, oof_scaled)
+        t_oof_mf1 = select_mean_fold_f1_threshold(
+            y_train,
+            groups_train,
+            oof_stack_scaled,
+            cv_seeds=cv_seeds_tuple,
+            n_splits=n_splits_cfg,
+            recall_floor=recall_floor_cfg,
+        )
 
         ci = cluster_bootstrap_ci(
             y_val, chosen_p, groups_val, n_iters=boot_iters, seed=boot_seed, baseline_probs=dummy_val_probs
@@ -1061,6 +1127,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             budget_fractions=tuple(config["budget_fractions"]),
             recall_targets=tuple(config["recall_targets"]),
             oof_f1_threshold=t_oof_f1,
+            oof_mean_fold_f1_threshold=t_oof_mf1,
         )
         t_primary = ops[config["primary_threshold_mode"]]["threshold"]
         red_mode = config.get("red_threshold_mode", "top_25")
@@ -1070,6 +1137,10 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         )
         segs = compute_segment_report(y_val, chosen_p, meta_val, t_primary)
         zones = compute_risk_zone_summary(y_val, chosen_p, t_primary, t_red)
+        cv_f1_mean = float(
+            np.mean([compute_threshold_metrics(y_train, oof_stack_scaled[r], t_primary)["f1"] for r in range(oof_stack_scaled.shape[0])])
+        )
+        val_f1_primary = float(ops[config["primary_threshold_mode"]]["f1"])
 
         bag_suffix = f", {rec['params']['n_seeds']}x bag" if rec["params"].get("n_seeds", 1) > 1 else ""
         label = f"{family} ({rec['feature_set']}{bag_suffix})"
@@ -1084,6 +1155,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             "calibrated": use_cal,
             "cv_ap_mean": rec["cv_ap_mean"],
             "cv_ap_std": rec["cv_ap_std"],
+            "cv_f1_mean": cv_f1_mean,
             "cv_roc_auc_mean": rec["cv_roc_auc_mean"],
             "cv_brier_mean": rec["cv_brier_mean"],
             "logo": rec["logo"],
@@ -1097,7 +1169,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             "rounding_audit": ra,
             "segments": segs,
             "risk_zones": zones,
-            "selection_score": float(0.5 * rec["cv_ap_mean"] + 0.5 * chosen_m["ap"]),
+            "selection_score": float(0.25 * rec["cv_ap_mean"] + 0.25 * chosen_m["ap"] + 0.25 * cv_f1_mean + 0.25 * val_f1_primary),
         }
 
     # Evaluate Soft Voting ensembles on validation.csv using already-fitted base finalists (prefit=True)
@@ -1105,7 +1177,8 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         norm_w = ens_rec["weights"]
         members_prefit = [(m, fitted_finalists[m], norm_w[m]) for m in norm_w]
         ens_est = SoftVotingEnsemble(members=members_prefit, prefit=True)
-        oof_ens = sum(norm_w[m] * oof_finalists_cal_or_raw[m] for m in norm_w)
+        oof_ens_stack = sum(norm_w[m] * oof_stack_cal_or_raw[m] for m in norm_w)
+        oof_ens = oof_ens_stack.mean(axis=0)
         cal_ens = PlattCalibratedModel.fit_from_oof(ens_est, oof_ens, y_train)
 
         p_raw = positive_proba(ens_est, X_val)
@@ -1117,17 +1190,18 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         chosen_p = p_cal if use_cal else p_raw
         chosen_m = m_cal if use_cal else m_raw
 
-        if use_cal and cal_ens.calibrator is not None:
-            oof_scaled = np.clip(
-                cal_ens.calibrator.predict_proba(
-                    np.log(np.clip(oof_ens, 1e-6, 1.0 - 1e-6) / (1.0 - np.clip(oof_ens, 1e-6, 1.0 - 1e-6))).reshape(-1, 1)
-                )[:, 1],
-                0.0,
-                1.0,
-            )
-        else:
-            oof_scaled = oof_ens
+        oof_stack_scaled = _apply_cal_stack(oof_ens_stack, cal_ens, use_cal)
+        oof_scaled = oof_stack_scaled.mean(axis=0)
+        oof_stack_cal_or_raw[ens_key] = oof_stack_scaled
         t_oof_f1 = select_oof_best_f1_threshold(y_train, oof_scaled)
+        t_oof_mf1 = select_mean_fold_f1_threshold(
+            y_train,
+            groups_train,
+            oof_stack_scaled,
+            cv_seeds=cv_seeds_tuple,
+            n_splits=n_splits_cfg,
+            recall_floor=recall_floor_cfg,
+        )
 
         ci = cluster_bootstrap_ci(
             y_val, chosen_p, groups_val, n_iters=boot_iters, seed=boot_seed, baseline_probs=dummy_val_probs
@@ -1138,6 +1212,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             budget_fractions=tuple(config["budget_fractions"]),
             recall_targets=tuple(config["recall_targets"]),
             oof_f1_threshold=t_oof_f1,
+            oof_mean_fold_f1_threshold=t_oof_mf1,
         )
         t_primary = ops[config["primary_threshold_mode"]]["threshold"]
         red_mode = config.get("red_threshold_mode", "top_25")
@@ -1147,6 +1222,10 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
         )
         segs = compute_segment_report(y_val, chosen_p, meta_val, t_primary)
         zones = compute_risk_zone_summary(y_val, chosen_p, t_primary, t_red)
+        cv_f1_mean = float(
+            np.mean([compute_threshold_metrics(y_train, oof_stack_scaled[r], t_primary)["f1"] for r in range(oof_stack_scaled.shape[0])])
+        )
+        val_f1_primary = float(ops[config["primary_threshold_mode"]]["f1"])
 
         label = ens_rec["label"]
         fitted_finalists[ens_key] = chosen_est
@@ -1169,6 +1248,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             "calibrated": use_cal,
             "cv_ap_mean": ens_rec["cv_ap_mean"],
             "cv_ap_std": ens_rec["cv_ap_std"],
+            "cv_f1_mean": cv_f1_mean,
             "cv_roc_auc_mean": ens_rec["cv_roc_auc_mean"],
             "cv_brier_mean": ens_rec["cv_brier_mean"],
             "logo": ens_rec["logo"],
@@ -1182,7 +1262,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
             "rounding_audit": ra,
             "segments": segs,
             "risk_zones": zones,
-            "selection_score": float(0.5 * ens_rec["cv_ap_mean"] + 0.5 * chosen_m["ap"]),
+            "selection_score": float(0.25 * ens_rec["cv_ap_mean"] + 0.25 * chosen_m["ap"] + 0.25 * cv_f1_mean + 0.25 * val_f1_primary),
         }
 
     # Winner selection (TZ 6 Level 2.3): pass rounding audit, highest combined CV+Val AP, tie-break lower Brier
@@ -1195,6 +1275,14 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
     winner_threshold = float(winner_info["primary_threshold"])
     winner_red_threshold = float(winner_info["red_threshold"])
     winner_val_probs = positive_proba(winner_est, X_val)
+    winner_fold_summary = compute_fold_summary(
+        y_train,
+        groups_train,
+        oof_stack_cal_or_raw[winner_key][0],
+        winner_threshold,
+        seed=cv_seeds_tuple[0],
+        n_splits=n_splits_cfg,
+    )
 
     print(
         f"[Level 2] Selected winner: {winner_info['label']} "
@@ -1376,6 +1464,7 @@ def run_train_and_validate(config_path: Path, output_dir: Path, n_jobs: int = -1
                 "finalists": level2_finalists,
                 "winner_segments": winner_info["segments"],
                 "winner_risk_zones": winner_info["risk_zones"],
+                "winner_fold_summary": winner_fold_summary,
                 "winner_rounding_audit": winner_info["rounding_audit"],
                 "error_analysis": error_analysis,
             },

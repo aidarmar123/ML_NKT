@@ -64,10 +64,17 @@ function bindTooltip(el, htmlFn) {
   el.addEventListener('mouseleave', hideTooltip);
 }
 
+function zoneColor(zone) {
+  if (zone === 'critical') return 'var(--critical)';
+  if (zone === 'high' || zone === 'red') return 'var(--red)';
+  if (zone === 'medium' || zone === 'yellow') return 'var(--yellow)';
+  return 'var(--green)';
+}
+
 /**
  * 1. Probability Histogram (0-100%) with Model Threshold Markers
  */
-export function renderProbabilityHistogram(container, items, threshold = null, redThreshold = null) {
+export function renderProbabilityHistogram(container, items, threshold = null, redThreshold = null, criticalThreshold = null) {
   if (!container) return;
   const valid = items.filter(x => x.riskPct !== null);
   if (!valid.length) {
@@ -79,17 +86,19 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
     from: i * 10,
     to: (i + 1) * 10,
     count: 0,
-    red: 0,
-    yellow: 0,
-    green: 0,
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
   }));
 
   valid.forEach(item => {
     const idx = Math.min(9, Math.max(0, Math.floor(item.riskPct / 10)));
     bins[idx].count += 1;
-    if (item.zone === 'red') bins[idx].red += 1;
-    else if (item.zone === 'yellow') bins[idx].yellow += 1;
-    else bins[idx].green += 1;
+    if (item.zone === 'critical') bins[idx].critical += 1;
+    else if (item.zone === 'high' || item.zone === 'red') bins[idx].high += 1;
+    else if (item.zone === 'medium' || item.zone === 'yellow') bins[idx].medium += 1;
+    else bins[idx].low += 1;
   });
 
   const W = 520;
@@ -125,17 +134,18 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
     const y = pad.top + plotH - h;
 
     let color = 'var(--green)';
-    if (b.red >= b.yellow && b.red > 0) color = 'var(--red)';
-    else if (b.yellow > 0) color = 'var(--yellow)';
+    if (b.critical > 0 && b.critical >= b.high) color = 'var(--critical)';
+    else if (b.high > 0 && b.high >= b.medium) color = 'var(--red)';
+    else if (b.medium > 0) color = 'var(--yellow)';
 
     const rect = svgEl('rect', {
       x, y, width: barW, height: Math.max(2, h), rx: 3,
       fill: color, class: 'chart-bar-interactive',
     });
     bindTooltip(rect, () => `
-      <div class="tt-title">Риск ${b.from}% – ${b.to}%</div>
+      <div class="tt-title">Вероятность коррозии ${b.from}% – ${b.to}%</div>
       <div class="tt-row"><span>Скважин:</span><strong>${b.count}</strong></div>
-      <div class="tt-row"><span>Красная / Жёлтая / Зелёная:</span><strong>${b.red} / ${b.yellow} / ${b.green}</strong></div>
+      <div class="tt-row"><span>Крит / Выс / Ср / Низ:</span><strong>${b.critical} / ${b.high} / ${b.medium} / ${b.low}</strong></div>
     `);
     svg.appendChild(rect);
 
@@ -167,9 +177,12 @@ export function renderProbabilityHistogram(container, items, threshold = null, r
     }, `${label} ${Math.round(pct)}%`));
   };
 
-  drawMarker(threshold, 'var(--yellow)', 'Порог');
+  drawMarker(threshold, 'var(--yellow)', 'Ср.');
   if (redThreshold !== null && redThreshold !== threshold) {
-    drawMarker(redThreshold, 'var(--red)', 'Красн.');
+    drawMarker(redThreshold, 'var(--red)', 'Выс.');
+  }
+  if (criticalThreshold !== null && criticalThreshold !== redThreshold) {
+    drawMarker(criticalThreshold, 'var(--critical)', 'Крит.');
   }
 
   container.innerHTML = '';
@@ -209,8 +222,8 @@ export function renderRiskMatrixScatter(container, items, hasRegression, onWellC
   }));
   svg.appendChild(svgEl('text', {
     x: pad.left + plotW - 6, y: pad.top + 14,
-    fill: 'var(--red)', class: 'chart-marker-text', 'text-anchor': 'end',
-  }, 'Критическая зона'));
+    fill: 'var(--critical)', class: 'chart-marker-text', 'text-anchor': 'end',
+  }, 'Приоритетная зона проверки'));
 
   // Grid Y
   for (let i = 0; i <= 4; i += 1) {
@@ -244,7 +257,7 @@ export function renderRiskMatrixScatter(container, items, hasRegression, onWellC
   svg.appendChild(svgEl('text', {
     x: pad.left + plotW / 2, y: H - 2,
     class: 'chart-axis-caption', 'text-anchor': 'middle',
-  }, 'Вероятность отказа (ML), %'));
+  }, 'Вероятность наличия коррозии (ML), %'));
 
   svg.appendChild(svgEl('text', {
     x: -(pad.top + plotH / 2), y: 14,
@@ -261,11 +274,11 @@ export function renderRiskMatrixScatter(container, items, hasRegression, onWellC
     const cx = pad.left + (Math.min(100, Math.max(0, p.riskPct)) / 100) * plotW;
     const yVal = hasRegression ? p.displayRate : p.depth;
     const cy = pad.top + plotH - (Math.min(yMax, Math.max(0, yVal)) / yMax) * plotH;
-    const color = p.zone === 'red' ? 'var(--red)' : p.zone === 'yellow' ? 'var(--yellow)' : 'var(--green)';
+    const color = zoneColor(p.zone);
 
     const dot = svgEl('circle', {
-      cx, cy, r: p.zone === 'red' ? 4.5 : 3.5,
-      fill: color, 'fill-opacity': 0.82, stroke: 'var(--surface)', 'stroke-width': 1,
+      cx, cy, r: p.zone === 'critical' ? 5 : p.zone === 'high' ? 4.2 : 3.5,
+      fill: color, 'fill-opacity': 0.84, stroke: 'var(--surface)', 'stroke-width': 1,
       class: 'chart-dot-interactive',
     });
 
@@ -279,7 +292,8 @@ export function renderRiskMatrixScatter(container, items, hasRegression, onWellC
       return `
         <div class="tt-title">Скважина ${escapeHtml(p.well)}</div>
         <div class="tt-row"><span>Месторождение:</span><strong>${escapeHtml(p.field)}</strong></div>
-        <div class="tt-row"><span>Риск отказа:</span><strong>${p.riskPct}%</strong></div>
+        <div class="tt-row"><span>Вероятность коррозии:</span><strong>${p.riskPct}%</strong></div>
+        <div class="tt-row"><span>Уровень приоритета:</span><strong>${escapeHtml(p.statusLabel || p.zone)}</strong></div>
         ${rateLine}${rangeLine}
         <div class="tt-hint">Кликните для открытия карточки</div>
       `;
@@ -341,7 +355,7 @@ export function renderRateIntervalChart(container, items, onWellClick) {
     const xPred = pad.left + (item.displayRate / maxX) * plotW;
     const xP10 = pad.left + ((item.predP10 ?? item.displayRate) / maxX) * plotW;
     const xP90 = pad.left + ((item.predP90 ?? item.displayRate) / maxX) * plotW;
-    const color = item.zone === 'red' ? 'var(--red)' : item.zone === 'yellow' ? 'var(--yellow)' : 'var(--accent)';
+    const color = zoneColor(item.zone);
 
     svg.appendChild(svgEl('text', {
       x: pad.left - 8, y: cy + 4,
@@ -371,7 +385,7 @@ export function renderRateIntervalChart(container, items, onWellClick) {
       <div class="tt-title">Скважина ${escapeHtml(item.well)}</div>
       <div class="tt-row"><span>Прогноз скорости:</span><strong>${item.displayRate.toFixed(2)} мм/год</strong></div>
       <div class="tt-row"><span>Интервал p10–p90:</span><strong>${(item.predP10 ?? 0).toFixed(2)} – ${(item.predP90 ?? 0).toFixed(2)} мм/год</strong></div>
-      <div class="tt-row"><span>Риск отказа:</span><strong>${item.riskPct ?? '—'}%</strong></div>
+      <div class="tt-row"><span>Вероятность коррозии:</span><strong>${item.riskPct ?? '—'}%</strong></div>
     `;
     bindTooltip(rangeBar, ttHtml);
     bindTooltip(dot, ttHtml);
@@ -442,7 +456,7 @@ export function renderShapChart(container, factors) {
     bindTooltip(rect, () => `
       <div class="tt-title">${escapeHtml(f.feature)}</div>
       <div class="tt-row"><span>Вклад SHAP:</span><strong>${val >= 0 ? '+' : ''}${val.toFixed(3)}</strong></div>
-      <div class="tt-hint">${val >= 0 ? 'Повышает вероятность отказа' : 'Снижает вероятность отказа'}</div>
+      <div class="tt-hint">${val >= 0 ? 'Повышает вероятность наличия коррозии' : 'Снижает вероятность наличия коррозии'}</div>
     `);
     svg.appendChild(rect);
 
@@ -518,8 +532,8 @@ export function renderRunsTrendChart(container, runs) {
     });
   };
 
-  drawSeries(getCoords('yellow_count'), 'var(--yellow)', 'Жёлтая зона');
-  drawSeries(getCoords('red_count'), 'var(--red)', 'Красная зона');
+  drawSeries(getCoords('yellow_count'), 'var(--yellow)', 'Средний риск');
+  drawSeries(getCoords('red_count'), 'var(--red)', 'Критический + Высокий');
 
   ordered.forEach((r, i) => {
     if (ordered.length > 6 && i % 2 !== 0 && i !== ordered.length - 1) return;
@@ -530,6 +544,84 @@ export function renderRunsTrendChart(container, runs) {
     svg.appendChild(svgEl('text', {
       x, y: H - 10, class: 'chart-axis-text', 'text-anchor': 'middle',
     }, dt));
+  });
+
+  container.innerHTML = '';
+  container.appendChild(svg);
+}
+
+
+/**
+ * 6. Temperature vs Corrosion Risk Scatter Plot (Section 7.4 & 8)
+ */
+export function renderTemperatureCorrosionChart(container, items, onWellClick) {
+  if (!container) return;
+  const pts = items.filter(it => it.tempRes !== null && it.tempRes !== undefined && it.riskPct !== null);
+  if (!pts.length) {
+    container.innerHTML = '<div class="empty-mini">Нет данных по температуре для построения графика</div>';
+    return;
+  }
+
+  const tVals = pts.map(p => p.tempRes);
+  const tMin = Math.max(0, Math.floor((Math.min(...tVals) - 5) / 10) * 10);
+  const tMax = Math.max(tMin + 20, Math.ceil((Math.max(...tVals) + 5) / 10) * 10);
+
+  const W = 560;
+  const H = 260;
+  const pad = { top: 20, right: 20, bottom: 38, left: 48 };
+  const plotW = W - pad.left - pad.right;
+  const plotH = H - pad.top - pad.bottom;
+
+  const svg = createSvg(W, H);
+
+  for (let i = 0; i <= 5; i += 1) {
+    const pct = i * 20;
+    const y = pad.top + plotH - (plotH * i) / 5;
+    svg.appendChild(svgEl('line', { x1: pad.left, y1: y, x2: W - pad.right, y2: y, class: 'chart-grid-line' }));
+    svg.appendChild(svgEl('text', { x: pad.left - 8, y: y + 3, class: 'chart-axis-text', 'text-anchor': 'end' }, `${pct}%`));
+  }
+
+  for (let i = 0; i <= 5; i += 1) {
+    const tv = tMin + ((tMax - tMin) * i) / 5;
+    const x = pad.left + (plotW * i) / 5;
+    svg.appendChild(svgEl('line', { x1: x, y1: pad.top, x2: x, y2: pad.top + plotH, class: 'chart-grid-line' }));
+    svg.appendChild(svgEl('text', { x, y: H - 16, class: 'chart-axis-text', 'text-anchor': 'middle' }, `${Math.round(tv)}°C`));
+  }
+
+  svg.appendChild(svgEl('text', { x: pad.left + plotW / 2, y: H - 2, class: 'chart-axis-caption', 'text-anchor': 'middle' }, 'Пластовая температура, °C'));
+  svg.appendChild(svgEl('text', {
+    x: -(pad.top + plotH / 2), y: 14, class: 'chart-axis-caption', 'text-anchor': 'middle', transform: 'rotate(-90)',
+  }, 'Вероятность коррозии, %'));
+
+  const renderPts = pts.length > 400
+    ? [...pts].sort((a, b) => b.riskPct - a.riskPct).slice(0, 400)
+    : pts;
+
+  renderPts.forEach(p => {
+    const cx = pad.left + ((Math.min(tMax, Math.max(tMin, p.tempRes)) - tMin) / (tMax - tMin)) * plotW;
+    const cy = pad.top + plotH - (Math.min(100, Math.max(0, p.riskPct)) / 100) * plotH;
+    const color = zoneColor(p.zone);
+
+    const dot = svgEl('circle', {
+      cx, cy, r: p.zone === 'critical' ? 4.8 : 3.6,
+      fill: color, 'fill-opacity': 0.8, stroke: 'var(--surface)', 'stroke-width': 1,
+      class: 'chart-dot-interactive',
+    });
+
+    bindTooltip(dot, () => `
+      <div class="tt-title">Скважина ${escapeHtml(p.well)}</div>
+      <div class="tt-row"><span>Месторождение:</span><strong>${escapeHtml(p.field)}</strong></div>
+      <div class="tt-row"><span>T пластовая:</span><strong>${p.tempRes.toFixed(1)} °C</strong></div>
+      ${p.tempWh !== null && p.tempWh !== undefined ? `<div class="tt-row"><span>T устьевая (Рамей):</span><strong>${p.tempWh.toFixed(1)} °C</strong></div>` : ''}
+      <div class="tt-row"><span>Вероятность коррозии:</span><strong>${p.riskPct}%</strong></div>
+      <div class="tt-row"><span>Уровень приоритета:</span><strong>${escapeHtml(p.statusLabel || p.zone)}</strong></div>
+      <div class="tt-hint">Кликните для открытия карточки</div>
+    `);
+    dot.addEventListener('click', () => {
+      hideTooltip();
+      if (onWellClick) onWellClick(p.index);
+    });
+    svg.appendChild(dot);
   });
 
   container.innerHTML = '';

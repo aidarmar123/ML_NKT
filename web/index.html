@@ -97,9 +97,13 @@
           <span class="nav-icon">◫</span>
           <span>Обзор и реестр</span>
         </button>
-        <button class="nav-btn" data-view="analytics" data-roles="admin,director">
+        <button class="nav-btn" data-view="top20" data-roles="admin,engineer,director">
+          <span class="nav-icon">▲</span>
+          <span>ТОП-20 критичных</span>
+        </button>
+        <button class="nav-btn" data-view="analytics" data-roles="admin,engineer,director">
           <span class="nav-icon">◔</span>
-          <span>Подробная статистика</span>
+          <span>Аналитика и метрики</span>
         </button>
         <button class="nav-btn" data-view="users" data-roles="admin">
           <span class="nav-icon">⚇</span>
@@ -142,6 +146,7 @@
             <input id="fileInput" type="file" accept=".csv,.xlsx,.xls" />
             <span>＋ Загрузить файл</span>
           </label>
+          <button class="btn btn-ghost" id="reportBtn" disabled title="Сформировать аналитический отчёт для инженера (HTML/PDF)">▤ Отчёт инженера</button>
           <button class="btn btn-ghost" id="exportBtn" disabled title="Экспортировать текущую таблицу в CSV">↓ Экспорт CSV</button>
         </div>
       </header>
@@ -150,7 +155,15 @@
       <div class="dev-metrics-bar" id="devMetricsBar" hidden>
         <div class="dev-bar-tag mono">DEV</div>
         <div class="dev-metric-item">
-          <span class="dev-metric-label">Классификация · PR_AUC</span>
+          <span class="dev-metric-label">F1 / Recall / Precision</span>
+          <div class="dev-metric-vals">
+            <strong class="mono" id="devF1">—</strong>
+            <span class="dev-metric-sub" id="devF1Sub">ожидание метрик</span>
+          </div>
+        </div>
+        <div class="dev-metric-sep"></div>
+        <div class="dev-metric-item">
+          <span class="dev-metric-label">Specificity / NPV / PR-AUC</span>
           <div class="dev-metric-vals">
             <strong class="mono" id="devPrAuc">—</strong>
             <span class="dev-metric-sub" id="devPrAucSub">нет metrics.json</span>
@@ -158,7 +171,7 @@
         </div>
         <div class="dev-metric-sep"></div>
         <div class="dev-metric-item">
-          <span class="dev-metric-label">Регрессия · R²</span>
+          <span class="dev-metric-label">Регрессия · R² / MAE</span>
           <div class="dev-metric-vals">
             <strong class="mono" id="devR2">—</strong>
             <span class="dev-metric-sub" id="devR2Sub">нет metrics.json</span>
@@ -166,7 +179,7 @@
         </div>
         <div class="dev-metric-sep"></div>
         <div class="dev-metric-item">
-          <span class="dev-metric-label">Пороги / Время</span>
+          <span class="dev-metric-label">Пороги (Ср / Выс / Крит)</span>
           <div class="dev-metric-vals">
             <strong class="mono" id="devThresholds">—</strong>
             <span class="dev-metric-sub" id="devLatency">ожидание расчёта</span>
@@ -181,21 +194,26 @@
           <button class="validation-close" id="validationClose" title="Скрыть">×</button>
         </div>
 
-        <div class="kpi-grid">
+        <div class="kpi-grid kpi-grid-5">
           <article class="kpi-card">
             <span class="kpi-label">Всего скважин</span>
             <strong class="kpi-value mono" id="kpiTotal">—</strong>
             <span class="kpi-sub" id="kpiSourceBadge">Ожидание файла</span>
           </article>
+          <article class="kpi-card kpi-critical">
+            <span class="kpi-label">Критический приоритет</span>
+            <strong class="kpi-value mono" id="kpiCritical">—</strong>
+            <span class="kpi-sub" id="kpiCriticalShare">Первоочередная проверка</span>
+          </article>
           <article class="kpi-card kpi-danger">
-            <span class="kpi-label">Красная зона (высокий риск)</span>
+            <span class="kpi-label">Высокий риск</span>
             <strong class="kpi-value mono" id="kpiHigh">—</strong>
-            <span class="kpi-sub" id="kpiHighShare">Нет данных</span>
+            <span class="kpi-sub" id="kpiHighShare">Необходима проверка</span>
           </article>
           <article class="kpi-card kpi-warn">
-            <span class="kpi-label">Жёлтая зона (внимание)</span>
+            <span class="kpi-label">Средний риск</span>
             <strong class="kpi-value mono" id="kpiMedium">—</strong>
-            <span class="kpi-sub" id="kpiMediumSub">Нет данных</span>
+            <span class="kpi-sub" id="kpiMediumSub">Требуется наблюдение</span>
           </article>
           <article class="kpi-card kpi-accent">
             <span class="kpi-label">Скорость коррозии (ML)</span>
@@ -208,8 +226,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Краткая сводка по зонам</h2>
-                <span class="card-sub">Распределение фонда по оценке ML_NKT</span>
+                <h2>Распределение по 4 уровням приоритета</h2>
+                <span class="card-sub">Индекс риска проверки (ML + физический RBI-слой)</span>
               </div>
             </div>
             <div class="donut-layout">
@@ -221,24 +239,24 @@
               </div>
               <div class="donut-legend">
                 <div class="legend-item">
+                  <span class="dot dot-critical"></span>
+                  <span class="legend-name">Критический</span>
+                  <strong class="mono" id="legCritVal">—</strong>
+                </div>
+                <div class="legend-item">
                   <span class="dot dot-red"></span>
-                  <span class="legend-name">Красная зона</span>
+                  <span class="legend-name">Высокий</span>
                   <strong class="mono" id="legRedVal">—</strong>
                 </div>
                 <div class="legend-item">
                   <span class="dot dot-warn"></span>
-                  <span class="legend-name">Жёлтая зона</span>
+                  <span class="legend-name">Средний</span>
                   <strong class="mono" id="legYellowVal">—</strong>
                 </div>
                 <div class="legend-item">
                   <span class="dot dot-green"></span>
-                  <span class="legend-name">Зелёная зона</span>
+                  <span class="legend-name">Низкий</span>
                   <strong class="mono" id="legGreenVal">—</strong>
-                </div>
-                <div class="legend-item">
-                  <span class="dot dot-muted"></span>
-                  <span class="legend-name">Нет данных</span>
-                  <strong class="mono" id="legUnknownVal">—</strong>
                 </div>
               </div>
             </div>
@@ -247,8 +265,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Распределение вероятностей отказа</h2>
-                <span class="card-sub">Гистограмма риска (0–100%) с порогами модели</span>
+                <h2>Распределение вероятности наличия коррозии</h2>
+                <span class="card-sub">Гистограмма калиброванной вероятности (0–100%) с порогами уровней</span>
               </div>
             </div>
             <div class="chart-box" id="probHistogramChart">
@@ -266,11 +284,11 @@
             <div class="toolbar-controls">
               <input type="text" class="input" id="searchInput" placeholder="Поиск: скважина или месторождение..." />
               <select class="select" id="zoneFilter">
-                <option value="all">Все зоны</option>
-                <option value="red">Красная зона</option>
-                <option value="yellow">Жёлтая зона</option>
-                <option value="green">Зелёная зона</option>
-                <option value="unknown">Нет данных</option>
+                <option value="all">Все уровни риска</option>
+                <option value="critical">Критический</option>
+                <option value="high">Высокий</option>
+                <option value="medium">Средний</option>
+                <option value="low">Низкий</option>
               </select>
 
               <!-- ЖИВОЙ ПОИСК МЕСТОРОЖДЕНИЙ (AUTOCOMPLETE) -->
@@ -297,18 +315,18 @@
                 <tr>
                   <th data-sort="rank" class="sortable">Приоритет <span class="sort-ind"></span></th>
                   <th data-sort="well" class="sortable">Скважина <span class="sort-ind"></span></th>
-                  <th data-sort="risk" class="sortable">Риск, % <span class="sort-ind"></span></th>
-                  <th data-sort="zone" class="sortable">Зона / Статус <span class="sort-ind"></span></th>
+                  <th data-sort="risk" class="sortable">Вероятн. коррозии, % <span class="sort-ind"></span></th>
+                  <th data-sort="zone" class="sortable">Уровень риска <span class="sort-ind"></span></th>
                   <th data-sort="rate" class="sortable">Скорость (ML), мм/год <span class="sort-ind"></span></th>
                   <th data-sort="field" class="sortable">Месторождение <span class="sort-ind"></span></th>
                   <th data-sort="depth" class="sortable">Глубина, м <span class="sort-ind"></span></th>
-                  <th>Ключевые факторы</th>
+                  <th>Ключевые факторы (SHAP)</th>
                 </tr>
               </thead>
               <tbody id="tableBody">
                 <tr>
                   <td colspan="8" class="empty-cell">
-                    Загрузите файл <b>.xlsx</b> или <b>.csv</b> (или перетащите его на страницу) для расчёта рисков моделью ML_NKT
+                    Загрузите файл <b>.xlsx</b> или <b>.csv</b> (или перетащите его на страницу) для расчёта индекса риска ML_NKT
                   </td>
                 </tr>
               </tbody>
@@ -316,20 +334,59 @@
           </div>
 
           <div class="table-footer">
-            <span id="tableNotice">Кликните по строке для открытия карточки скважины и рекомендаций.</span>
+            <span id="tableNotice">Кликните по строке для открытия карточки скважины, аналогов и рекомендаций.</span>
             <div class="pagination" id="pagination"></div>
           </div>
         </div>
       </section>
 
-      <!-- VIEW 2: DETAILED ANALYTICS (ADMIN & DIRECTOR ONLY) -->
+      <!-- VIEW 1B: TOP-20 CRITICAL WELLS (ALL ROLES) -->
+      <section class="view" id="view-top20">
+        <div class="card table-card">
+          <div class="table-toolbar">
+            <div class="toolbar-left">
+              <h2>ТОП-20 критичных скважин для дополнительной проверки</h2>
+              <span class="row-counter mono" id="top20Badge">Ранжирование по индексу риска (ML + RBI)</span>
+            </div>
+            <div class="toolbar-controls">
+              <button class="btn btn-ghost btn-sm" id="top20ReportBtn" disabled>▤ Сформировать отчёт инженера</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Скважина</th>
+                  <th>Месторождение</th>
+                  <th>Вероятн. коррозии</th>
+                  <th>Скорость (ML), мм/год</th>
+                  <th>Уровень риска</th>
+                  <th>Приоритет проверки</th>
+                  <th>Основные факторы (SHAP)</th>
+                </tr>
+              </thead>
+              <tbody id="top20Body">
+                <tr>
+                  <td colspan="8" class="empty-cell">Загрузите файл данных для формирования списка ТОП-20 критичных скважин</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-footer">
+            <span>Кликните по любой скважине из ТОП-20 для просмотра карточки, похожих аналогов, ориентира ГОСТ 12,5% и плана обследования.</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: DETAILED ANALYTICS & METRICS -->
       <section class="view" id="view-analytics">
         <div class="analytics-grid">
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Матрица рисков отказа</h2>
-                <span class="card-sub" id="scatterSub">Вероятность отказа (%) × Скорость коррозии (мм/год)</span>
+                <h2>Матрица приоритизации проверки</h2>
+                <span class="card-sub" id="scatterSub">Вероятность наличия коррозии (%) × Скорость коррозии (мм/год)</span>
               </div>
               <span class="badge">Клик по точке → карточка</span>
             </div>
@@ -341,8 +398,36 @@
           <div class="card">
             <div class="card-head">
               <div>
+                <h2>Зависимость риска коррозии от температуры</h2>
+                <span class="card-sub">Пластовая температура (°C) × Вероятность наличия коррозии (%)</span>
+              </div>
+              <span class="badge">T пластовая</span>
+            </div>
+            <div class="chart-box" id="tempCorrosionChart">
+              <div class="empty-mini">Нет загруженных данных</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="analytics-grid" style="margin-top: 16px;">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Метрики качества и матрица ошибок (2×2)</h2>
+                <span class="card-sub" id="cmSourceSub">Показатели модели классификации (F1, Recall, Precision, Specificity, NPV)</span>
+              </div>
+              <span class="badge" id="cmBadge">test</span>
+            </div>
+            <div id="confusionMatrixBox">
+              <div class="empty-mini">Ожидание метрик модели или файла с фактической разметкой</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
                 <h2>Прогноз скорости коррозии (p10–p90)</h2>
-                <span class="card-sub">Топ-10 скважин с доверительным интервалом</span>
+                <span class="card-sub">Топ-10 скважин с 80%-м доверительным интервалом</span>
               </div>
               <span class="badge">Range Chart</span>
             </div>
@@ -356,8 +441,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Влияние факторов на отказ (SHAP)</h2>
-                <span class="card-sub">Средний вклад признаков в повышение/снижение риска</span>
+                <h2>Влияние факторов на риск коррозии (SHAP)</h2>
+                <span class="card-sub">Средний вклад признаков в повышение/снижение вероятности коррозии</span>
               </div>
               <span class="badge">SHAP</span>
             </div>
@@ -369,8 +454,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Все месторождения по уровню риска</h2>
-                <span class="card-sub">Количество проблемных скважин к общему числу</span>
+                <h2>Распределение уровней риска по месторождениям</h2>
+                <span class="card-sub">Доля скважин Критического и Высокого уровней к общему числу</span>
               </div>
             </div>
             <div class="bars-container" id="allFieldsBars">
@@ -383,8 +468,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Динамика зон риска по расчётам</h2>
-                <span class="card-sub">Изменение красной и жёлтой зон (из БД SQLite)</span>
+                <h2>Динамика уровней риска по расчётам</h2>
+                <span class="card-sub">Изменение числа скважин высокого/критического и среднего риска</span>
               </div>
               <span class="badge">Тренд</span>
             </div>
@@ -407,7 +492,7 @@
                     <th>Файл</th>
                     <th>Кто загрузил</th>
                     <th>Скважин</th>
-                    <th>Зоны (К/Ж/З)</th>
+                    <th>Крит+Выс / Ср / Низ</th>
                     <th>Время</th>
                   </tr>
                 </thead>

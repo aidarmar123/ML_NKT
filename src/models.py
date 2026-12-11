@@ -14,7 +14,7 @@ from catboost import CatBoostClassifier, Pool
 from interpret.glassbox import ExplainableBoostingClassifier
 from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin
 from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from xgboost import DMatrix, XGBClassifier
@@ -409,6 +409,38 @@ def make_xgboost(
     )
 
 
+def make_hgb(
+    f1_features: tuple[str, ...] | None = None,
+    random_seed: int = 42,
+    max_iter: int = 200,
+    max_depth: int = 4,
+    max_leaf_nodes: int = 15,
+    learning_rate: float = 0.03,
+    min_samples_leaf: int = 15,
+    l2_regularization: float = 5.0,
+) -> Pipeline:
+    """HistGradientBoostingClassifier with native categoricals and fit-in-fold F1 features."""
+    return Pipeline(
+        [
+            ("features", FeatureBuilder(f1_features=f1_features)),
+            ("cat", CatDtypeConverter(cat_cols=CATEGORIES)),
+            (
+                "model",
+                HistGradientBoostingClassifier(
+                    max_iter=int(max_iter),
+                    max_depth=int(max_depth),
+                    max_leaf_nodes=int(max_leaf_nodes),
+                    learning_rate=float(learning_rate),
+                    min_samples_leaf=int(min_samples_leaf),
+                    l2_regularization=float(l2_regularization),
+                    categorical_features="from_dtype",
+                    random_state=int(random_seed),
+                ),
+            ),
+        ]
+    )
+
+
 def make_tabpfn(
     f1_features: tuple[str, ...] | None = None,
     n_estimators: int = 8,
@@ -459,6 +491,8 @@ def build_model_from_spec(
         return make_rf(f1_features=f1_features, random_seed=random_seed, **params)
     if family == "xgboost":
         return make_xgboost(f1_features=f1_features, random_seed=random_seed, **params)
+    if family == "hgb":
+        return make_hgb(f1_features=f1_features, random_seed=random_seed, **params)
     if family == "tabpfn":
         return make_tabpfn(f1_features=f1_features, random_seed=random_seed, **params)
     if family == "soft_voting":
@@ -501,7 +535,13 @@ def _compute_feature_contribs(estimator: Any, X: pd.DataFrame) -> tuple[list[str
         fast_members = [
             (n, e, w)
             for n, e, w in members
-            if not (isinstance(unwrap_pipeline(e), Pipeline) and isinstance(unwrap_pipeline(e).named_steps.get("model"), DeterministicTabPFN))
+            if not (
+                isinstance(unwrap_pipeline(e), Pipeline)
+                and isinstance(
+                    unwrap_pipeline(e).named_steps.get("model"),
+                    (DeterministicTabPFN, HistGradientBoostingClassifier),
+                )
+            )
         ]
         chosen = fast_members if fast_members else members
         w_tot = sum(w for _, _, w in chosen)
@@ -592,6 +632,19 @@ def _compute_feature_contribs(estimator: Any, X: pd.DataFrame) -> tuple[list[str
         for j, p in enumerate(parent_names):
             agg[:, parent_idx[p]] += mat_enc[:, j]
         return unique_parents, agg
+
+    if isinstance(model, HistGradientBoostingClassifier):
+        X_feat = pipe.named_steps["features"].transform(X)
+        X_cat = pipe.named_steps["cat"].transform(X_feat)
+        base_logits = _logit(model.predict_proba(X_cat)[:, 1])
+        feat_names = list(X_feat.columns)
+        agg = np.zeros((len(X_feat), len(feat_names)), dtype=float)
+        for j, col in enumerate(feat_names):
+            X_occ = X_cat.copy()
+            X_occ[col] = np.nan
+            occ_logits = _logit(model.predict_proba(X_occ)[:, 1])
+            agg[:, j] = base_logits - occ_logits
+        return feat_names, agg
 
     if isinstance(model, DeterministicTabPFN):
         # Batched standardized-feature zero-occlusion sensitivity in log-odds space.
